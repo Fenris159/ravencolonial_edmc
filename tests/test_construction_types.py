@@ -1,4 +1,4 @@
-"""Regression tests for Ravencolonial construction types and orbital allowlist parity."""
+"""Regression tests for Ravencolonial construction types, dialog opening, and orbital filtering."""
 
 from __future__ import annotations
 
@@ -159,6 +159,21 @@ class _FakeVar:
         self._value = value
 
 
+def _make_stub_dialog(dialog_module: ModuleType) -> Any:
+    """Construct a headless CreateProjectDialog instance for selection/validation tests."""
+    dialog_cls = dialog_module.CreateProjectDialog
+    dialog: Any = dialog_cls.__new__(dialog_cls)
+    dialog.construction_types = dialog_module.CONSTRUCTION_TYPES
+    dialog.site_var = _FakeVar()
+    dialog.category_var = _FakeVar()
+    dialog.model_var = _FakeVar()
+    dialog.name_var = _FakeVar("Test Port")
+    dialog.model_combo = {"values": []}
+    dialog._set_body_from_site = MagicMock()
+    dialog.plugin = SimpleNamespace(current_market_id=396000, current_system="Sol")
+    return dialog
+
+
 def test_all_55_construction_types_match_canonical_catalog(dialog_module: ModuleType) -> None:
     """Every category and canonical API buildType matches RavenColonialWeb site-data."""
     construction_types = dialog_module.CONSTRUCTION_TYPES
@@ -194,7 +209,7 @@ def test_minerva_and_gaea_large_settlements_are_not_swapped(dialog_module: Modul
 
 
 def test_pheobe_and_tellus_hub_codes_match_ravencolonial(dialog_module: ModuleType) -> None:
-    """Small Bio uses 'pheobe' and Exploration/Industrial Tellus hubs use 'tellus_e'/'tellus_i'."""
+    """Small Bio uses 'pheobe', Tellus hubs use 'tellus_e'/'tellus_i', and legacy 'tellus' is ambiguous."""
     construction_types = dialog_module.CONSTRUCTION_TYPES
     resolve = dialog_module.resolve_construction_type
 
@@ -206,7 +221,8 @@ def test_pheobe_and_tellus_hub_codes_match_ravencolonial(dialog_module: ModuleTy
     assert resolve("phoebe") == ("Tier 2: Bio Settlement: Small", "Pheobe")
     assert resolve("tellus_e") == ("Tier 2: Exploration Hub", "Tellus")
     assert resolve("tellus_i") == ("Tier 2: Industrial Hub", "Tellus")
-    assert resolve("tellus") == ("Tier 2: Industrial Hub", "Tellus")
+    # Legacy 'tellus' is ambiguous between Exploration and Industrial hubs and must not guess.
+    assert resolve("tellus") is None
 
 
 @pytest.mark.parametrize(
@@ -216,48 +232,54 @@ def test_pheobe_and_tellus_hub_codes_match_ravencolonial(dialog_module: ModuleTy
         ("Minerva", ("Tier 2: Military Settlement: Large", "Minerva")),
         ("gaea", ("Tier 2: Industrial Settlement: Large", "Gaea")),
         ("Vesta (primary)", ("Tier 1: Civilian Outpost", "Vesta")),
-        ("no_truss?", ("Tier 2: Coriolis Starport", "No truss")),
         ("no truss", ("Tier 2: Coriolis Starport", "No truss")),
-        ("coriolis", ("Tier 2: Coriolis Starport", "No truss")),
-        ("coriolis?", ("Tier 2: Coriolis Starport", "No truss")),
-        ("orbis", ("Tier 3: Orbis Starport", "Apollo")),
-        ("orbis?", ("Tier 3: Orbis Starport", "Apollo")),
-        ("dodec?", ("Tier 3: Dodec Starport", "Dodec")),
         ("comos", ("Tier 2: Tourist Settlement: Medium", "Comus")),
+        ("phoebe", ("Tier 2: Bio Settlement: Small", "Pheobe")),
+        # Family-only and uncertain '?' rows identify the category but require explicit model selection.
+        ("coriolis", ("Tier 2: Coriolis Starport", None)),
+        ("coriolis?", ("Tier 2: Coriolis Starport", None)),
+        ("no_truss?", ("Tier 2: Coriolis Starport", None)),
+        ("orbis", ("Tier 3: Orbis Starport", None)),
+        ("orbis?", ("Tier 3: Orbis Starport", None)),
+        ("dodec?", ("Tier 3: Dodec Starport", None)),
+        ("Vesta? (primary)", ("Tier 1: Civilian Outpost", None)),
+        # Ambiguous / placeholder rows require choosing both category and model.
+        ("tellus", None),
+        ("tellus?", None),
+        ("outpost", None),
         ("outpost?", None),
+        ("installation", None),
         ("installation?", None),
         ("", None),
+        ("?", None),
         (None, None),
     ],
 )
-def test_resolve_construction_type_normalizes_aliases_and_suffixes(
+def test_resolve_construction_type_normalizes_aliases_and_uncertainty(
     dialog_module: ModuleType,
     raw_build_type: Optional[str],
-    expected: Optional[tuple[str, str]],
+    expected: Optional[tuple[str, Optional[str]]],
 ) -> None:
-    """Site buildType lookup resolves casing, '(primary)', trailing '?', and legacy aliases."""
+    """Exact codes auto-pick models; family/uncertain types return (category, None); ambiguous types return None."""
     assert dialog_module.resolve_construction_type(raw_build_type) == expected
 
 
-def test_all_aliases_resolve_to_valid_canonical_entries(dialog_module: ModuleType) -> None:
-    """Every configured alias maps to an existing canonical buildType."""
+def test_all_aliases_and_families_point_to_valid_catalog_entries(dialog_module: ModuleType) -> None:
+    """Every configured exact alias and family alias maps to an existing catalog entry."""
     canonical_codes = {code for models in dialog_module.CONSTRUCTION_TYPES.values() for code in models.values()}
     for alias, target in dialog_module.BUILD_TYPE_ALIASES.items():
         assert target in canonical_codes, f"Alias {alias!r} points to unknown target {target!r}"
-        assert dialog_module.resolve_construction_type(alias) is not None
+        resolved = dialog_module.resolve_construction_type(alias)
+        assert resolved is not None and resolved[1] is not None
+
+    for family_key, category in dialog_module.FAMILY_ONLY_BUILD_TYPES.items():
+        assert category in dialog_module.CONSTRUCTION_TYPES
+        assert dialog_module.resolve_construction_type(family_key) == (category, None)
 
 
-def test_on_site_selected_populates_category_and_model_for_fixed_types(dialog_module: ModuleType) -> None:
-    """Selecting a pre-planned site auto-populates the matching category and model."""
-    dialog_cls = dialog_module.CreateProjectDialog
-    dialog: Any = dialog_cls.__new__(dialog_cls)
-    dialog.construction_types = dialog_module.CONSTRUCTION_TYPES
-    dialog.site_var = _FakeVar()
-    dialog.category_var = _FakeVar()
-    dialog.model_var = _FakeVar()
-    dialog.model_combo = {}
-    dialog._set_body_from_site = MagicMock()
-
+def test_on_site_selected_populates_confirmed_models(dialog_module: ModuleType) -> None:
+    """Selecting a pre-planned site with a confirmed model auto-populates category and model."""
+    dialog = _make_stub_dialog(dialog_module)
     cases: List[tuple[str, str, str]] = [
         ("minerva", "Tier 2: Military Settlement: Large", "Minerva"),
         ("gaea", "Tier 2: Industrial Settlement: Large", "Gaea"),
@@ -265,7 +287,7 @@ def test_on_site_selected_populates_category_and_model_for_fixed_types(dialog_mo
         ("tellus_e", "Tier 2: Exploration Hub", "Tellus"),
         ("tellus_i", "Tier 2: Industrial Hub", "Tellus"),
         ("Vesta (primary)", "Tier 1: Civilian Outpost", "Vesta"),
-        ("coriolis?", "Tier 2: Coriolis Starport", "No truss"),
+        ("no truss", "Tier 2: Coriolis Starport", "No truss"),
     ]
     dialog.site_data_map = {
         f"Site ({bt})": {"name": "Site", "buildType": bt, "bodyNum": 1}
@@ -280,8 +302,56 @@ def test_on_site_selected_populates_category_and_model_for_fixed_types(dialog_mo
         assert expected_model in dialog.model_combo["values"]
 
 
-def test_orbital_allowlist_matches_orbital_vs_surface_partition() -> None:
-    """Orbital allowlist contains all orbital types and zero surface types."""
+def test_on_site_selected_requires_model_confirmation_for_uncertain_and_ambiguous_plans(
+    dialog_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uncertain guesses leave model blank; ambiguous legacy 'tellus' clears both category and model."""
+    dialog = _make_stub_dialog(dialog_module)
+    errors: List[tuple[str, str]] = []
+    monkeypatch.setattr(dialog_module.messagebox, "showerror", lambda title, msg: errors.append((title, msg)))
+
+    # Start with a previously selected concrete model to ensure stale values are cleared.
+    dialog.category_var.set("Tier 2: Military Settlement: Large")
+    dialog.model_var.set("Minerva")
+    dialog.model_combo["values"] = ["Minerva"]
+
+    dialog.site_data_map = {
+        "Uncertain Orbis": {"name": "Orbis Plan", "buildType": "orbis?", "bodyNum": 2},
+        "Uncertain Dodec": {"name": "Dodec Plan", "buildType": "dodec?", "bodyNum": 3},
+        "Uncertain Coriolis": {"name": "Coriolis Plan", "buildType": "no_truss?", "bodyNum": 4},
+        "Legacy Tellus": {"name": "Tellus Plan", "buildType": "tellus", "bodyNum": 5},
+    }
+
+    for key, expected_cat, expected_models in [
+        ("Uncertain Orbis", "Tier 3: Orbis Starport", ["Apollo", "Artemis"]),
+        ("Uncertain Dodec", "Tier 3: Dodec Starport", ["Dodec", "Quint truss", "Dec truss"]),
+        ("Uncertain Coriolis", "Tier 2: Coriolis Starport", ["No truss", "Dual truss", "Quad truss"]),
+    ]:
+        dialog.site_var.set(key)
+        dialog._on_site_selected()
+        assert dialog.category_var.get() == expected_cat
+        assert dialog.model_combo["values"] == expected_models
+        assert dialog.model_var.get() == ""
+        assert dialog._resolve_selected_build_type() is None
+        assert dialog._validate_create_inputs() is False
+
+    # Legacy ambiguous 'tellus' clears category and model so user must pick Exploration vs Industrial.
+    dialog.category_var.set("Tier 2: Exploration Hub")
+    dialog.model_var.set("Tellus")
+    dialog.model_combo["values"] = ["Tellus"]
+    dialog.site_var.set("Legacy Tellus")
+    dialog._on_site_selected()
+    assert dialog.category_var.get() == ""
+    assert dialog.model_var.get() == ""
+    assert dialog.model_combo["values"] == []
+    assert dialog._validate_create_inputs() is False
+    assert dialog._set_body_from_site.call_count == 4
+    assert len(errors) == 4
+
+
+def test_orbital_allowlist_admits_only_resolvable_orbital_models() -> None:
+    """Orbital allowlist contains real orbital types and excludes surface, placeholder, and '?' guesses."""
     orbital_codes = {code for codes in EXPECTED_ORBITAL_CATEGORIES.values() for code in codes}
     surface_codes = {code for codes in EXPECTED_SURFACE_CATEGORIES.values() for code in codes}
 
@@ -291,30 +361,93 @@ def test_orbital_allowlist_matches_orbital_vs_surface_partition() -> None:
     for code in orbital_codes:
         assert is_orbital_build_type(code) is True
         assert is_orbital_build_type(f"{code.upper()} (primary)") is True
-        assert is_orbital_build_type(f"{code}?") is True
+        assert is_orbital_build_type(f"{code}?") is False
 
     for code in surface_codes:
         assert is_orbital_build_type(code) is False
 
-    for guess in ("outpost?", "installation?", "orbis?", "coriolis?", "no truss", "no_truss?"):
-        assert is_orbital_build_type(guess) is True
+    for resolvable_alt in ("coriolis", "no truss", "orbis"):
+        assert is_orbital_build_type(resolvable_alt) is True
 
-    for non_orbital in ("settlement?", "facility?", "", "?", None):
-        assert is_orbital_build_type(non_orbital) is False
+    for blocked in (
+        "outpost",
+        "outpost?",
+        "installation",
+        "installation?",
+        "orbis?",
+        "coriolis?",
+        "dodec?",
+        "no_truss?",
+        "settlement?",
+        "facility?",
+        "",
+        "?",
+        None,
+    ):
+        assert is_orbital_build_type(blocked) is False
 
     assert normalize_build_type("Vesta (primary)") == "vesta"
-    assert normalize_build_type("no_truss?") == "no_truss"
-    assert normalize_build_type("outpost?") == "outpost"
+    assert normalize_build_type("outpost?") == "outpost?"
+
+
+def test_non_architect_plan_sites_worker_rejects_placeholders_and_guesses(
+    edmc_plugin: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-architect helpers only receive confirmed orbital plan rows, never 'outpost?' or placeholders."""
+    load, _plugin = edmc_plugin
+    worker_module = sys.modules[f"{load.__package__}.ui.plan_sites_refresh"]
+    rows = [
+        {"id": "1", "status": "plan", "buildType": "vesta"},
+        {"id": "2", "status": "plan", "buildType": "Vesta (primary)"},
+        {"id": "3", "status": "plan", "buildType": "outpost?"},
+        {"id": "4", "status": "plan", "buildType": "installation?"},
+        {"id": "5", "status": "plan", "buildType": "outpost"},
+        {"id": "6", "status": "plan", "buildType": "installation"},
+        {"id": "7", "status": "plan", "buildType": "orbis?"},
+        {"id": "8", "status": "plan", "buildType": "minerva"},
+    ]
+
+    def get(url: str, **kwargs: Any) -> SimpleNamespace:
+        payload: Any = "ArchitectCmdr" if url.endswith("/architect") else rows
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    monkeypatch.setattr(worker_module, "new_http_session", lambda **kwargs: SimpleNamespace(get=get))
+    result = worker_module.fetch_plan_sites_worker(
+        base="https://ravencolonial.net",
+        system_address=42,
+        cmdr_name="HelperCmdr",
+        headers={},
+    )
+    assert result["ok"] is True
+    assert result["allow_create_new"] is False
+    assert [row["id"] for row in result["rows"]] == ["1", "2"]
+
+
+def test_open_create_dialog_imports_package_module_without_relative_import_error(
+    edmc_plugin: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UIManager._open_create_dialog imports the package dialog module rather than a top-level import."""
+    load, plugin = edmc_plugin
+    dialog_mod = importlib.import_module(f"{load.__package__}.create_project_dialog")
+    opened: List[tuple[Any, Any]] = []
+    monkeypatch.setattr(plugin.ui_manager, "_preflight_active_project_before_create_or_link", lambda: True)
+    monkeypatch.setattr(
+        dialog_mod,
+        "CreateProjectDialog",
+        lambda parent, plug_obj: opened.append((parent, plug_obj)),
+    )
+    # Remove any top-level cached module and ensure the plugin root on sys.path cannot trigger a broken import.
+    monkeypatch.delitem(sys.modules, "create_project_dialog", raising=False)
+    parent = object()
+    plugin.ui_manager._open_create_dialog(parent)
+    assert opened == [(parent, plugin)]
 
 
 def test_dialog_create_resolves_fixed_api_codes(dialog_module: ModuleType) -> None:
     """_resolve_selected_build_type emits canonical Ravencolonial API codes."""
-    dialog_cls = dialog_module.CreateProjectDialog
-    dialog: Any = dialog_cls.__new__(dialog_cls)
-    dialog.construction_types = dialog_module.CONSTRUCTION_TYPES
-    dialog.category_var = _FakeVar()
-    dialog.model_var = _FakeVar()
-
+    dialog = _make_stub_dialog(dialog_module)
     for category, model, expected_code in [
         ("Tier 2: Military Settlement: Large", "Minerva", "minerva"),
         ("Tier 2: Industrial Settlement: Large", "Gaea", "gaea"),

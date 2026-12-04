@@ -8,17 +8,18 @@ Release titles and dates are aligned with [GitHub Releases](https://github.com/F
 
 ### Fixed
 
+- **Create Build Project dialog import** - Fixed `UIManager._open_create_dialog` (`ui/manager.py`) to use a package-relative import (`from .. import create_project_dialog`) so opening the dialog from the main UI does not fail with a relative-import `ImportError`.
 - **Construction types parity** - Fixed swapped Tier 2 large settlement definitions in **Create Project** (`create_project_dialog.py`) so **Minerva** (`minerva`) maps to **Tier 2: Military Settlement: Large** and **Gaea** (`gaea`) maps to **Tier 2: Industrial Settlement: Large**.
-- **Bio Settlement & Tellus hub build types** - Updated **Tier 2: Bio Settlement: Small** to emit RavenColonial's canonical `pheobe` build type (instead of `phoebe`), and split **Tellus** into `tellus_e` (**Tier 2: Exploration Hub**) and `tellus_i` (**Tier 2: Industrial Hub**) to remove the duplicate `tellus` mapping.
-- **Pre-planned site & orbital normalization** - Extracted `CONSTRUCTION_TYPES`, `BUILD_TYPE_ALIASES`, and `resolve_construction_type` in `create_project_dialog.py`, and updated `orbital_allowlist.normalize_build_type` to normalize case, `(primary)` suffixes, trailing `?` markers, and legacy aliases (`coriolis`, `no truss`, `orbis`, `comos`, `tellus`, `phoebe`).
+- **Bio Settlement & Tellus hub build types** - Updated **Tier 2: Bio Settlement: Small** to emit RavenColonial's canonical `pheobe` build type (instead of `phoebe`), and split **Tellus** into `tellus_e` (**Tier 2: Exploration Hub**) and `tellus_i` (**Tier 2: Industrial Hub**). Ambiguous legacy `tellus` plans clear stale selections and require an explicit choice rather than guessing.
+- **Uncertain & placeholder site handling** - Split exact 1-to-1 aliases (`no truss`, `comos`, `phoebe`) from family-only aliases (`coriolis`, `orbis`) and `?`-suffixed guesses (`orbis?`, `dodec?`, `no_truss?`) in `create_project_dialog.py` so uncertain rows pre-select only the category and require explicit model confirmation before creation. Excluded unresolvable orbital placeholders (`outpost`, `installation`) and `?`-suffixed guesses from `orbital_allowlist.py` so non-architect helpers are only offered linkable orbital build types.
 
 ### Tests
 
-- Added `tests/test_construction_types.py` verifying all 55 construction categories (110 unique canonical API build types), Minerva/Gaea, Pheobe, `tellus_e`/`tellus_i`, alias and suffix normalization, `_on_site_selected` auto-population, and orbital-vs-surface allowlist parity.
+- Added `tests/test_construction_types.py` verifying all 55 construction categories (110 unique canonical API build types), Minerva/Gaea, Pheobe, `tellus_e`/`tellus_i`, ambiguous `tellus` clearing, uncertain/family model confirmation, non-architect helper plan filtering, `UIManager._open_create_dialog` package import, and orbital-vs-surface allowlist parity.
 
 ### Validation
 
-- Full local suite: **689 passed, 1 skipped**; repository-wide Flake8: **0 findings**; `python -m compileall -q .` clean.
+- Full local suite: **699 passed, 1 skipped**; repository-wide Flake8: **0 findings**; `python -m compileall -q .` clean.
 
 ## [1.8.6] - 2026-11-23
 

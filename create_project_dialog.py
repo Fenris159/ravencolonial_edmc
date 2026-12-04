@@ -205,32 +205,59 @@ CONSTRUCTION_TYPES: Dict[str, Dict[str, str]] = {
     },
 }
 
-# Legacy / RavenColonialWeb altTypes aliases normalized to canonical API buildType codes.
+# Unambiguous 1-to-1 legacy/typo aliases that identify a single canonical model.
 BUILD_TYPE_ALIASES: Dict[str, str] = {
-    "coriolis": "no_truss",
     "no truss": "no_truss",
-    "orbis": "apollo",
     "comos": "comus",
     "phoebe": "pheobe",
-    "tellus": "tellus_i",
+}
+
+# Family-only aliases where the category is known but the model variant must be chosen explicitly.
+FAMILY_ONLY_BUILD_TYPES: Dict[str, str] = {
+    "coriolis": "Tier 2: Coriolis Starport",
+    "orbis": "Tier 3: Orbis Starport",
 }
 
 
-def resolve_construction_type(
-    build_type: Optional[str],
-    construction_types: Optional[Dict[str, Dict[str, str]]] = None,
+def _find_canonical_construction_type(
+    canonical: str,
+    catalog: Dict[str, Dict[str, str]],
 ) -> Optional[Tuple[str, str]]:
-    """Resolve a Ravencolonial ``buildType`` to its ``(category, model_name)`` pair."""
-    key = normalize_build_type(build_type)
-    if not key:
-        return None
-    canonical = BUILD_TYPE_ALIASES.get(key, key)
-    catalog = CONSTRUCTION_TYPES if construction_types is None else construction_types
+    """Return ``(category, model_name)`` matching ``canonical`` in ``catalog``."""
     for category, models in catalog.items():
         for model_name, model_value in models.items():
             if model_value.lower() == canonical:
                 return category, model_name
     return None
+
+
+def resolve_construction_type(
+    build_type: Optional[str],
+    construction_types: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Optional[Tuple[str, Optional[str]]]:
+    """Resolve a Ravencolonial ``buildType`` to ``(category, model_name)``.
+
+    Returns ``(category, None)`` when only the construction family is known (for
+    example ``coriolis``, ``orbis``, or any uncertain ``?``-suffixed guess) so the
+    caller can pre-select the category while requiring the user to choose a
+    confirmed model. Returns ``None`` for ambiguous or unknown types such as
+    legacy ``tellus``, ``outpost?``, or ``installation?``.
+    """
+    normalized = normalize_build_type(build_type)
+    if not normalized:
+        return None
+    uncertain = normalized.endswith("?")
+    key = normalized.rstrip("?").strip() if uncertain else normalized
+    if not key:
+        return None
+    catalog = CONSTRUCTION_TYPES if construction_types is None else construction_types
+    family_category = FAMILY_ONLY_BUILD_TYPES.get(key)
+    if family_category is not None:
+        return (family_category, None) if family_category in catalog else None
+    match = _find_canonical_construction_type(BUILD_TYPE_ALIASES.get(key, key), catalog)
+    if match is None:
+        return None
+    return match[0], (None if uncertain else match[1])
 
 
 def _themed_tk_text_colors() -> Dict[str, str]:
@@ -766,14 +793,19 @@ class CreateProjectDialog:
             model_list = list(self.construction_types[category].keys())
             self.model_combo['values'] = model_list
 
-            # Set the specific model
-            self.model_var.set(model_name)
+            # Set the specific model, or leave blank when the variant is uncertain/unspecified
+            self.model_var.set(model_name or '')
 
             # Set the body if available in site data
             self._set_body_from_site(site_data)
             return
 
-        logger.warning(f"No matching construction type found for buildType: {build_type}")
+        # Clear stale selections when a plan row is ambiguous (e.g. legacy 'tellus') or unknown
+        self.category_var.set('')
+        self.model_combo['values'] = []
+        self.model_var.set('')
+        self._set_body_from_site(site_data)
+        logger.warning(f"No unambiguous construction type found for buildType: {build_type}")
 
     def _set_body_from_site(self, site_data: Dict[str, Any]) -> None:
         """Set the body dropdown based on site data."""
