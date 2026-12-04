@@ -2,9 +2,10 @@
 Orbital-only Ravencolonial ``buildType`` allowlist.
 
 Strings match RavenColonialWeb ``src/site-data.ts`` ``siteTypes`` rows where
-``orbital`` is ``true`` (``subTypes`` + ``altTypes``), excluding the empty
-placeholder ``''``. ``installation`` and ``outpost`` placeholder rows are
-included because they appear in that table as orbital.
+``orbital`` is ``true`` (``subTypes`` + ``altTypes``), excluding unknown
+placeholder rows (``''``, ``'installation'``, ``'outpost'``) and uncertain
+``'?'``-suffixed guesses so non-architect helpers are only offered resolvable
+orbital build types.
 
 Sync this module when the website adds or reclassifies build types.
 
@@ -14,6 +15,7 @@ membership is O(1).
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 # Alphabetical for diff-friendly maintenance (generator-friendly one-time build).
@@ -48,7 +50,6 @@ _ORBITAL_BUILD_TYPE_TUPLE: tuple[str, ...] = (
     "hedone",
     "hermes",
     "ichnaea",
-    "installation",
     "laverna",
     "nemesis",
     "no truss",  # alt spelling (space) for Coriolis family
@@ -57,7 +58,6 @@ _ORBITAL_BUILD_TYPE_TUPLE: tuple[str, ...] = (
     "ocellus",
     "orbis",
     "opora",
-    "outpost",  # placeholder row in web table; kept for parity with site-data
     "pasithea",
     "phorcys",
     "pistis",
@@ -75,11 +75,14 @@ _ORBITAL_BUILD_TYPE_TUPLE: tuple[str, ...] = (
 ORBITAL_BUILD_TYPES: frozenset[str] = frozenset(_ORBITAL_BUILD_TYPE_TUPLE)
 
 
+_PRIMARY_SUFFIX_RE = re.compile(r"\s*\(primary\)\s*", re.IGNORECASE)
+
+
 def normalize_build_type(build_type: Optional[str]) -> str:
-    """Strip and remove ``' (primary)'`` suffix (same convention as web ``getSiteType``)."""
+    """Normalize a Ravencolonial ``buildType`` key for exact lookup."""
     if build_type is None:
         return ""
-    return str(build_type).replace(" (primary)", "").strip()
+    return _PRIMARY_SUFFIX_RE.sub("", str(build_type)).strip().lower()
 
 
 def is_orbital_build_type(build_type: Optional[str]) -> bool:

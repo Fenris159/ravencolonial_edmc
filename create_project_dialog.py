@@ -9,18 +9,255 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import logging
 import webbrowser
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .load import RavencolonialPlugin
 
 from .api.client import prepare_put_project_body, resolve_build_id
 from .i18n import tr, trf
+from .orbital_allowlist import normalize_build_type
 from .plugin_config.settings import edmc_log_path_hint
 from .ui.edmc_theme import apply_theme_to_widget_subtree
 
 # Get logger
 logger = logging.getLogger(__name__)
+
+# Hierarchical construction types: Tier/Category -> Model -> Ravencolonial API buildType.
+# Kept aligned with RavenColonialWeb src/site-data.ts and SrvSurvey colonization-costs2.json.
+CONSTRUCTION_TYPES: Dict[str, Dict[str, str]] = {
+    # Tier 3 Starports
+    "Tier 3: Ocellus Starport": {"Ocellus": "ocellus"},
+    "Tier 3: Orbis Starport": {
+        "Apollo": "apollo",
+        "Artemis": "artemis",
+    },
+    "Tier 3: Dodec Starport": {
+        "Dodec": "dodec",
+        "Quint truss": "quint_truss",
+        "Dec truss": "dec_truss",
+    },
+    "Tier 3: Large Planetary Port": {
+        "Aphrodite": "aphrodite",
+        "Hera": "hera",
+        "Poseidon": "poseidon",
+        "Zeus": "zeus",
+    },
+    # Tier 2 Starports
+    "Tier 2: Coriolis Starport": {
+        "No truss": "no_truss",
+        "Dual truss": "dual_truss",
+        "Quad truss": "quad_truss",
+    },
+    "Tier 2: Asteroid Starport": {"Asteroid": "asteroid"},
+    # Tier 1 Outposts
+    "Tier 1: Civilian Outpost": {"Vesta": "vesta"},
+    "Tier 1: Commercial Outpost": {"Plutus": "plutus"},
+    "Tier 1: Industrial Outpost": {"Vulcan": "vulcan"},
+    "Tier 1: Military Outpost": {"Nemesis": "nemesis"},
+    "Tier 1: Scientific Outpost": {"Prometheus": "prometheus"},
+    "Tier 1: Pirate Outpost": {"Dysnomia": "dysnomia"},
+    # Tier 1 Small Installations
+    "Tier 1: Satellite Installation": {
+        "Angelia": "angelia",
+        "Eirene": "eirene",
+        "Hermes": "hermes",
+    },
+    "Tier 1: Communication Installation": {
+        "Aletheia": "aletheia",
+        "Pistis": "pistis",
+        "Soter": "soter",
+    },
+    "Tier 1: Space Farm": {"Demeter": "demeter"},
+    "Tier 1: Pirate Base Installation": {
+        "Apate": "apate",
+        "Laverna": "laverna",
+    },
+    "Tier 1: Mining/Industrial Installation": {
+        "Euthenia": "euthenia",
+        "Phorcys": "phorcys",
+    },
+    "Tier 1: Relay Installation": {
+        "Enodia": "enodia",
+        "Ichnaea": "ichnaea",
+    },
+    # Tier 1 Surface Outposts
+    "Tier 1: Civilian Surface Outpost": {
+        "Atropos": "atropos",
+        "Clotho": "clotho",
+        "Decima": "decima",
+        "Hestia": "hestia",
+        "Lachesis": "lachesis",
+        "Nona": "nona",
+    },
+    "Tier 1: Industrial Surface Outpost": {
+        "Bia": "bia",
+        "Hephaestus": "hephaestus",
+        "Mefitis": "mefitis",
+        "Opis": "opis",
+        "Ponos": "ponos",
+        "Tethys": "tethys",
+    },
+    "Tier 1: Scientific Surface Outpost": {
+        "Ananke": "ananke",
+        "Antevorta": "antevorta",
+        "Fauna": "fauna",
+        "Necessitas": "necessitas",
+        "Porrima": "porrima",
+        "Providentia": "providentia",
+    },
+    # Tier 1 Settlements
+    "Tier 1: Agriculture Settlement: Small": {"Consus": "consus"},
+    "Tier 1: Agriculture Settlement: Medium": {
+        "Annona": "annona",
+        "Picumnus": "picumnus",
+    },
+    "Tier 1: Mining Settlement: Small": {"Ourea": "ourea"},
+    "Tier 1: Mining Settlement: Medium": {
+        "Mantus": "mantus",
+        "Orcus": "orcus",
+    },
+    "Tier 1: Industrial Settlement: Small": {"Fontus": "fontus"},
+    "Tier 1: Industrial Settlement: Medium": {
+        "Meteope": "meteope",
+        "Minthe": "minthe",
+        "Palici": "palici",
+    },
+    "Tier 1: Military Settlement: Small": {"Ioke": "ioke"},
+    "Tier 1: Military Settlement: Medium": {
+        "Bellona": "bellona",
+        "Enyo": "enyo",
+        "Polemos": "polemos",
+    },
+    # Tier 2 Installations
+    "Tier 2: Military Installation": {
+        "Alastor": "alastor",
+        "Vacuna": "vacuna",
+    },
+    "Tier 2: Security Installation": {
+        "Dicaeosyne": "dicaeosyne",
+        "Eunomia": "eunomia",
+        "Nomos": "nomos",
+        "Poena": "poena",
+    },
+    "Tier 2: Government Installation": {"Harmonia": "harmonia"},
+    "Tier 2: Medical Installation": {
+        "Asclepius": "asclepius",
+        "Eupraxia": "eupraxia",
+    },
+    "Tier 2: Research Installation": {
+        "Astraeus": "astraeus",
+        "Coeus": "coeus",
+        "Dione": "dione",
+        "Dodona": "dodona",
+    },
+    "Tier 2: Tourist Installation": {
+        "Hedone": "hedone",
+        "Opora": "opora",
+        "Pasithea": "pasithea",
+    },
+    "Tier 2: Space Bar Installation": {
+        "Bacchus": "bacchus",
+        "Dionysus": "dionysus",
+    },
+    # Tier 2 Settlements
+    "Tier 2: Agriculture Settlement: Large": {
+        "Ceres": "ceres",
+        "Fornax": "fornax",
+    },
+    "Tier 2: Mining Settlement: Large": {
+        "Aerecura": "aerecura",
+        "Erebus": "erebus",
+    },
+    "Tier 2: Industrial Settlement: Large": {"Gaea": "gaea"},
+    "Tier 2: Military Settlement: Large": {"Minerva": "minerva"},
+    "Tier 2: Bio Settlement: Small": {"Pheobe": "pheobe"},
+    "Tier 2: Bio Settlement: Medium": {
+        "Asteria": "asteria",
+        "Caerus": "caerus",
+    },
+    "Tier 2: Bio Settlement: Large": {"Chronos": "chronos"},
+    "Tier 2: Tourist Settlement: Small": {"Aergia": "aergia"},
+    "Tier 2: Tourist Settlement: Medium": {
+        "Comus": "comus",
+        "Gelos": "gelos",
+    },
+    "Tier 2: Tourist Settlement: Large": {"Fufluns": "fufluns"},
+    # Tier 2 Hubs
+    "Tier 2: Extraction Hub": {"Tartarus": "tartarus"},
+    "Tier 2: Civilian Hub": {"Aegle": "aegle"},
+    "Tier 2: Exploration Hub": {"Tellus": "tellus_e"},
+    "Tier 2: Outpost Hub": {"Io": "io"},
+    "Tier 2: Scientific Hub": {
+        "Athena": "athena",
+        "Caelus": "caelus",
+    },
+    "Tier 2: Military Hub": {
+        "Alala": "alala",
+        "Ares": "ares",
+    },
+    "Tier 2: Refinery Hub": {"Silenus": "silenus"},
+    "Tier 2: High Tech Hub": {"Janus": "janus"},
+    "Tier 2: Industrial Hub": {
+        "Eunostus": "eunostus",
+        "Molae": "molae",
+        "Tellus": "tellus_i",
+    },
+}
+
+# Unambiguous 1-to-1 legacy/typo aliases that identify a single canonical model.
+BUILD_TYPE_ALIASES: Dict[str, str] = {
+    "no truss": "no_truss",
+    "comos": "comus",
+    "phoebe": "pheobe",
+}
+
+# Family-only aliases where the category is known but the model variant must be chosen explicitly.
+FAMILY_ONLY_BUILD_TYPES: Dict[str, str] = {
+    "coriolis": "Tier 2: Coriolis Starport",
+    "orbis": "Tier 3: Orbis Starport",
+}
+
+
+def _find_canonical_construction_type(
+    canonical: str,
+    catalog: Dict[str, Dict[str, str]],
+) -> Optional[Tuple[str, str]]:
+    """Return ``(category, model_name)`` matching ``canonical`` in ``catalog``."""
+    for category, models in catalog.items():
+        for model_name, model_value in models.items():
+            if model_value.lower() == canonical:
+                return category, model_name
+    return None
+
+
+def resolve_construction_type(
+    build_type: Optional[str],
+    construction_types: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Optional[Tuple[str, Optional[str]]]:
+    """Resolve a Ravencolonial ``buildType`` to ``(category, model_name)``.
+
+    Returns ``(category, None)`` when only the construction family is known (for
+    example ``coriolis``, ``orbis``, or any uncertain ``?``-suffixed guess) so the
+    caller can pre-select the category while requiring the user to choose a
+    confirmed model. Returns ``None`` for ambiguous or unknown types such as
+    legacy ``tellus``, ``outpost?``, or ``installation?``.
+    """
+    normalized = normalize_build_type(build_type)
+    if not normalized:
+        return None
+    uncertain = normalized.endswith("?")
+    key = normalized.rstrip("?").strip() if uncertain else normalized
+    if not key:
+        return None
+    catalog = CONSTRUCTION_TYPES if construction_types is None else construction_types
+    family_category = FAMILY_ONLY_BUILD_TYPES.get(key)
+    if family_category is not None:
+        return (family_category, None) if family_category in catalog else None
+    match = _find_canonical_construction_type(BUILD_TYPE_ALIASES.get(key, key), catalog)
+    if match is None:
+        return None
+    return match[0], (None if uncertain else match[1])
 
 
 def _themed_tk_text_colors() -> Dict[str, str]:
@@ -289,187 +526,7 @@ class CreateProjectDialog:
 
         # Construction Type (two-dropdown system like SRVSurvey)
         # Hierarchical structure: Tier/Category -> Model -> API Code
-        self.construction_types = {
-            # Tier 3 Starports
-            "Tier 3: Ocellus Starport": {"Ocellus": "ocellus"},
-            "Tier 3: Orbis Starport": {
-                "Apollo": "apollo",
-                "Artemis": "artemis"
-            },
-            "Tier 3: Dodec Starport": {
-                "Dodec": "dodec",
-                "Quint truss": "quint_truss",
-                "Dec truss": "dec_truss"
-            },
-            "Tier 3: Large Planetary Port": {
-                "Aphrodite": "aphrodite",
-                "Hera": "hera",
-                "Poseidon": "poseidon",
-                "Zeus": "zeus"
-            },
-            # Tier 2 Starports
-            "Tier 2: Coriolis Starport": {
-                "No truss": "no_truss",
-                "Dual truss": "dual_truss",
-                "Quad truss": "quad_truss"
-            },
-            "Tier 2: Asteroid Starport": {"Asteroid": "asteroid"},
-            # Tier 1 Outposts
-            "Tier 1: Civilian Outpost": {"Vesta": "vesta"},
-            "Tier 1: Commercial Outpost": {"Plutus": "plutus"},
-            "Tier 1: Industrial Outpost": {"Vulcan": "vulcan"},
-            "Tier 1: Military Outpost": {"Nemesis": "nemesis"},
-            "Tier 1: Scientific Outpost": {"Prometheus": "prometheus"},
-            "Tier 1: Pirate Outpost": {"Dysnomia": "dysnomia"},
-            # Tier 1 Small Installations
-            "Tier 1: Satellite Installation": {
-                "Angelia": "angelia",
-                "Eirene": "eirene",
-                "Hermes": "hermes"
-            },
-            "Tier 1: Communication Installation": {
-                "Aletheia": "aletheia",
-                "Pistis": "pistis",
-                "Soter": "soter"
-            },
-            "Tier 1: Space Farm": {"Demeter": "demeter"},
-            "Tier 1: Pirate Base Installation": {
-                "Apate": "apate",
-                "Laverna": "laverna"
-            },
-            "Tier 1: Mining/Industrial Installation": {
-                "Euthenia": "euthenia",
-                "Phorcys": "phorcys"
-            },
-            "Tier 1: Relay Installation": {
-                "Enodia": "enodia",
-                "Ichnaea": "ichnaea"
-            },
-            # Tier 1 Surface Outposts
-            "Tier 1: Civilian Surface Outpost": {
-                "Atropos": "atropos",
-                "Clotho": "clotho",
-                "Decima": "decima",
-                "Hestia": "hestia",
-                "Lachesis": "lachesis",
-                "Nona": "nona"
-            },
-            "Tier 1: Industrial Surface Outpost": {
-                "Bia": "bia",
-                "Hephaestus": "hephaestus",
-                "Mefitis": "mefitis",
-                "Opis": "opis",
-                "Ponos": "ponos",
-                "Tethys": "tethys"
-            },
-            "Tier 1: Scientific Surface Outpost": {
-                "Ananke": "ananke",
-                "Antevorta": "antevorta",
-                "Fauna": "fauna",
-                "Necessitas": "necessitas",
-                "Porrima": "porrima",
-                "Providentia": "providentia"
-            },
-            # Tier 1 Settlements
-            "Tier 1: Agriculture Settlement: Small": {"Consus": "consus"},
-            "Tier 1: Agriculture Settlement: Medium": {
-                "Annona": "annona",
-                "Picumnus": "picumnus"
-            },
-            "Tier 1: Mining Settlement: Small": {"Ourea": "ourea"},
-            "Tier 1: Mining Settlement: Medium": {
-                "Mantus": "mantus",
-                "Orcus": "orcus"
-            },
-            "Tier 1: Industrial Settlement: Small": {"Fontus": "fontus"},
-            "Tier 1: Industrial Settlement: Medium": {
-                "Meteope": "meteope",
-                "Minthe": "minthe",
-                "Palici": "palici"
-            },
-            "Tier 1: Military Settlement: Small": {"Ioke": "ioke"},
-            "Tier 1: Military Settlement: Medium": {
-                "Bellona": "bellona",
-                "Enyo": "enyo",
-                "Polemos": "polemos"
-            },
-            # Tier 2 Installations
-            "Tier 2: Military Installation": {
-                "Alastor": "alastor",
-                "Vacuna": "vacuna"
-            },
-            "Tier 2: Security Installation": {
-                "Dicaeosyne": "dicaeosyne",
-                "Eunomia": "eunomia",
-                "Nomos": "nomos",
-                "Poena": "poena"
-            },
-            "Tier 2: Government Installation": {"Harmonia": "harmonia"},
-            "Tier 2: Medical Installation": {
-                "Asclepius": "asclepius",
-                "Eupraxia": "eupraxia"
-            },
-            "Tier 2: Research Installation": {
-                "Astraeus": "astraeus",
-                "Coeus": "coeus",
-                "Dione": "dione",
-                "Dodona": "dodona"
-            },
-            "Tier 2: Tourist Installation": {
-                "Hedone": "hedone",
-                "Opora": "opora",
-                "Pasithea": "pasithea"
-            },
-            "Tier 2: Space Bar Installation": {
-                "Bacchus": "bacchus",
-                "Dionysus": "dionysus"
-            },
-            # Tier 2 Settlements
-            "Tier 2: Agriculture Settlement: Large": {
-                "Ceres": "ceres",
-                "Fornax": "fornax"
-            },
-            "Tier 2: Mining Settlement: Large": {
-                "Aerecura": "aerecura",
-                "Erebus": "erebus"
-            },
-            "Tier 2: Military Settlement: Large": {"Gaea": "gaea"},
-            "Tier 2: Industrial Settlement: Large": {"Minerva": "minerva"},
-            "Tier 2: Bio Settlement: Small": {"Phoebe": "phoebe"},
-            "Tier 2: Bio Settlement: Medium": {
-                "Asteria": "asteria",
-                "Caerus": "caerus"
-            },
-            "Tier 2: Bio Settlement: Large": {"Chronos": "chronos"},
-            "Tier 2: Tourist Settlement: Small": {"Aergia": "aergia"},
-            "Tier 2: Tourist Settlement: Medium": {
-                "Comus": "comus",
-                "Gelos": "gelos"
-            },
-            "Tier 2: Tourist Settlement: Large": {"Fufluns": "fufluns"},
-            # Tier 2 Hubs
-            "Tier 2: Extraction Hub": {"Tartarus": "tartarus"},
-            "Tier 2: Civilian Hub": {"Aegle": "aegle"},
-            "Tier 2: Exploration Hub": {"Tellus": "tellus"},
-            "Tier 2: Outpost Hub": {"Io": "io"},
-            "Tier 2: Scientific Hub": {
-                "Athena": "athena",
-                "Caelus": "caelus"
-            },
-            "Tier 2: Military Hub": {
-                "Alala": "alala",
-                "Ares": "ares"
-            },
-            "Tier 2: Refinery Hub": {
-                "Silenus": "silenus"
-            },
-            "Tier 2: High Tech Hub": {"Janus": "janus"},
-            "Tier 2: Industrial Hub": {
-                "Eunostus": "eunostus",
-                "Molae": "molae",
-                "Tellus": "tellus"
-            },
-        }
+        self.construction_types = CONSTRUCTION_TYPES
 
         # First dropdown: Construction Type (Tier + Category)
         ttk.Label(main_frame, text=tr("Construction Type:")).grid(row=row, column=0, sticky=tk.W, pady=2)
@@ -724,26 +781,31 @@ class CreateProjectDialog:
         logger.debug(f"Full site data: {site_data}")
 
         # Search through construction_types to find matching category and model
-        for category, models in self.construction_types.items():
-            for model_name, model_value in models.items():
-                if model_value == build_type:
-                    logger.debug(f"Found match: category={category}, model={model_name}")
+        resolved = resolve_construction_type(build_type, self.construction_types)
+        if resolved is not None:
+            category, model_name = resolved
+            logger.debug(f"Found match: category={category}, model={model_name}")
 
-                    # Set the category
-                    self.category_var.set(category)
+            # Set the category
+            self.category_var.set(category)
 
-                    # Populate models for this category
-                    model_list = list(self.construction_types[category].keys())
-                    self.model_combo['values'] = model_list
+            # Populate models for this category
+            model_list = list(self.construction_types[category].keys())
+            self.model_combo['values'] = model_list
 
-                    # Set the specific model
-                    self.model_var.set(model_name)
+            # Set the specific model, or leave blank when the variant is uncertain/unspecified
+            self.model_var.set(model_name or '')
 
-                    # Set the body if available in site data
-                    self._set_body_from_site(site_data)
-                    return
+            # Set the body if available in site data
+            self._set_body_from_site(site_data)
+            return
 
-        logger.warning(f"No matching construction type found for buildType: {build_type}")
+        # Clear stale selections when a plan row is ambiguous (e.g. legacy 'tellus') or unknown
+        self.category_var.set('')
+        self.model_combo['values'] = []
+        self.model_var.set('')
+        self._set_body_from_site(site_data)
+        logger.warning(f"No unambiguous construction type found for buildType: {build_type}")
 
     def _set_body_from_site(self, site_data: Dict[str, Any]) -> None:
         """Set the body dropdown based on site data."""

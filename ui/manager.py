@@ -1287,7 +1287,7 @@ class UIManager:
             if not self._preflight_active_project_before_create_or_link():
                 return
             try:
-                import create_project_dialog
+                from .. import create_project_dialog
                 create_project_dialog.CreateProjectDialog(parent, self.plugin)
             except (ImportError, *OVERLAY_UI_ERRORS) as e:
                 logger.error("Failed to open create dialog: %s", e, exc_info=True)
