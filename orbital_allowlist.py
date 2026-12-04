@@ -14,6 +14,7 @@ membership is O(1).
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 # Alphabetical for diff-friendly maintenance (generator-friendly one-time build).
@@ -75,11 +76,15 @@ _ORBITAL_BUILD_TYPE_TUPLE: tuple[str, ...] = (
 ORBITAL_BUILD_TYPES: frozenset[str] = frozenset(_ORBITAL_BUILD_TYPE_TUPLE)
 
 
+_PRIMARY_SUFFIX_RE = re.compile(r"\s*\(primary\)\s*", re.IGNORECASE)
+
+
 def normalize_build_type(build_type: Optional[str]) -> str:
-    """Strip and remove ``' (primary)'`` suffix (same convention as web ``getSiteType``)."""
+    """Normalize a Ravencolonial ``buildType`` key (same convention as web ``getSiteType``)."""
     if build_type is None:
         return ""
-    return str(build_type).replace(" (primary)", "").strip()
+    key = _PRIMARY_SUFFIX_RE.sub("", str(build_type)).strip()
+    return key.rstrip("?").strip().lower()
 
 
 def is_orbital_build_type(build_type: Optional[str]) -> bool:
