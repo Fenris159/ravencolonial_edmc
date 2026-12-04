@@ -4,7 +4,23 @@ All notable changes to the Ravencolonial EDMC plugin are documented in this file
 
 Release titles and dates are aligned with [GitHub Releases](https://github.com/Fenris159/ravencolonial_edmc/releases) when published there (using each release’s publish date in UTC, `YYYY-MM-DD`). Older entries may reference releases from the upstream fork history.
 
-## [Unreleased]
+## [1.8.7] - 2026-12-04
+
+### Fixed
+
+- **Construction types parity** - Fixed swapped Tier 2 large settlement definitions in **Create Project** (`create_project_dialog.py`) so **Minerva** (`minerva`) maps to **Tier 2: Military Settlement: Large** and **Gaea** (`gaea`) maps to **Tier 2: Industrial Settlement: Large**.
+- **Bio Settlement & Tellus hub build types** - Updated **Tier 2: Bio Settlement: Small** to emit RavenColonial's canonical `pheobe` build type (instead of `phoebe`), and split **Tellus** into `tellus_e` (**Tier 2: Exploration Hub**) and `tellus_i` (**Tier 2: Industrial Hub**) to remove the duplicate `tellus` mapping.
+- **Pre-planned site & orbital normalization** - Extracted `CONSTRUCTION_TYPES`, `BUILD_TYPE_ALIASES`, and `resolve_construction_type` in `create_project_dialog.py`, and updated `orbital_allowlist.normalize_build_type` to normalize case, `(primary)` suffixes, trailing `?` markers, and legacy aliases (`coriolis`, `no truss`, `orbis`, `comos`, `tellus`, `phoebe`).
+
+### Tests
+
+- Added `tests/test_construction_types.py` verifying all 55 construction categories (110 unique canonical API build types), Minerva/Gaea, Pheobe, `tellus_e`/`tellus_i`, alias and suffix normalization, `_on_site_selected` auto-population, and orbital-vs-surface allowlist parity.
+
+### Validation
+
+- Full local suite: **689 passed, 1 skipped**; repository-wide Flake8: **0 findings**; `python -m compileall -q .` clean.
+
+## [1.8.6] - 2026-11-23
 
 ### Added
 
