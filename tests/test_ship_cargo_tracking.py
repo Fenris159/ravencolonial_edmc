@@ -135,7 +135,7 @@ def test_startup_in_flight_seeds_cargo_publishes_and_tracks_in_flight_mutations(
     assert [item["cargo"] for item in h.published] == [{"steel": 784}, {"steel": 780}]
 
 
-def test_startup_empty_hold_honors_cargo_json_confirmation_only(
+def test_startup_empty_hold_requires_cargo_confirmation(
     edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Empty-hold StartUp publishes only when CargoJSON confirms an observed empty hold."""
@@ -166,6 +166,47 @@ def test_startup_empty_hold_honors_cargo_json_confirmation_only(
     _drain(h.plugin)
     assert len(h.published) == 1
     assert h.published[0]["cargo"] == {}
+
+
+def test_startup_preserves_queued_empty_hold(
+    edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ship Cargo callback queued before StartUp still clears the remote hold."""
+    h = _make_ship_harness(edmc_plugin, monkeypatch)
+    state = _ship_state({})
+    h.load.journal_entry(
+        "Alpha", False, "Sol", "",
+        {"event": "Cargo", "timestamp": "2026-12-05T00:00:01Z", "Vessel": "Ship", "Count": 0, "Inventory": []},
+        state,
+    )
+    h.load.journal_entry(
+        "Alpha", False, "Sol", "",
+        {"event": "StartUp", "timestamp": "2026-12-05T00:00:02Z", "Docked": False},
+        state,
+    )
+    settle_commander_links(h.plugin)
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{}]
+
+
+def test_startup_publishes_empty_hold_confirmed_by_inline_journal_cargo(
+    edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """An inline Cargo row confirms an empty hold even without an EDMC CargoJSON snapshot."""
+    h = _make_ship_harness(edmc_plugin, monkeypatch)
+    monkeypatch.setattr(h.load.config, "get_str", lambda key: {
+        "journaldir": str(tmp_path), "ravencolonial_api_key": "test-key",
+    }.get(key, ""))
+    row = {"event": "Cargo", "timestamp": "2026-12-05T00:00:01Z", "Vessel": "Ship", "Count": 0, "Inventory": []}
+    (tmp_path / "Journal.2026-12-05T000000.01.log").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    h.load.journal_entry(
+        "Alpha", False, "Sol", "",
+        {"event": "StartUp", "timestamp": "2026-12-05T00:00:02Z", "Docked": False},
+        _ship_state({}),
+    )
+    settle_commander_links(h.plugin)
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{}]
 
 
 def test_startup_on_foot_waits_until_boarding_to_publish_ship_cargo(

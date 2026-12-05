@@ -19,7 +19,7 @@ def _state_exempt_ship_mutation(entry: Mapping[str, Any]) -> bool:
     return event == 'SearchAndRescue' and not isinstance(entry.get('Items'), list)
 
 
-def _startup_ship_cargo(state: Mapping[str, Any]) -> Optional[dict[str, int]]:
+def _startup_ship_cargo(state: Mapping[str, Any], *, journal_empty: bool) -> Optional[dict[str, int]]:
     """EDMC has already replayed the journal when it synthesizes StartUp."""
     sidecar = state.get('CargoJSON')
     if isinstance(sidecar, Mapping) and str(sidecar.get('Vessel') or 'Ship').lower() != 'ship':
@@ -28,7 +28,7 @@ def _startup_ship_cargo(state: Mapping[str, Any]) -> Optional[dict[str, int]]:
     if not isinstance(raw, Mapping):
         return None
     cargo = cargo_counts(raw)
-    if cargo or isinstance(sidecar, Mapping) and complete_cargo_inventory(sidecar) == {}:
+    if cargo or journal_empty or isinstance(sidecar, Mapping) and complete_cargo_inventory(sidecar) == {}:
         return cargo
     return None
 
@@ -184,10 +184,10 @@ class CarrierShipCargoTracker:
         return None if self._ship is None else dict(self._ship)
 
     def seed_ship_cargo(
-        self, state: Mapping[str, Any], contributions: list[dict[str, Any]],
+        self, state: Mapping[str, Any], contributions: list[dict[str, Any]], *, journal_empty: bool,
     ) -> Optional[dict[str, int]]:
         """Seed from EDMC's hold after accounting for deliveries since the last ship inventory."""
-        if not self.is_main_ship(state) or (cargo := _startup_ship_cargo(state)) is None:
+        if not self.is_main_ship(state) or (cargo := _startup_ship_cargo(state, journal_empty=journal_empty)) is None:
             return None
         for contribution in contributions:
             _add_signed(cargo, self._ship_changes(contribution))
@@ -266,7 +266,7 @@ class CarrierShipCargoTracker:
     def observe_journal(self, entry: Mapping[str, Any], state: Mapping[str, Any], market_id: Any) -> None:
         """Consume context changes only; process owns every movement exactly once."""
         event = entry.get('event')
-        if event in {'StartUp', 'LoadGame', 'ShutDown', 'ShipyardSwap', 'ShipyardBuy'}:
+        if event in {'LoadGame', 'ShutDown', 'ShipyardSwap', 'ShipyardBuy'}:
             self.reset()
             if event == 'LoadGame':
                 ship = str(entry.get('Ship') or '').lower()
@@ -283,6 +283,8 @@ class CarrierShipCargoTracker:
     ) -> None:
         if event in {'Docked', 'Location', 'Undocked'}:
             self.reset_dock(self._dock_fallback(state))
+        elif event == 'StartUp':
+            self.reset_dock()
         elif event in {'MarketBuy', 'MarketSell'} and str(entry.get('MarketID')) != str(market_id):
             self.reset(self._dock_fallback(state))
 

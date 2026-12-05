@@ -424,28 +424,31 @@ def _scan_recent_journal_entries(
 
 def _startup_cargo_boundary(entry: Dict[str, Any]) -> bool:
     event = entry.get("event")
-    return event in {"ColonisationContribution", "LoadGame", "ShipyardSwap", "ShipyardBuy", "Died"} or (
+    return event in {"ColonisationContribution", "LoadGame", "ShutDown", "ShipyardSwap", "ShipyardBuy", "Died"} or (
         event == "Cargo" and entry.get("Vessel") == "Ship"
     )
 
 
-def _trailing_construction_contributions(
+def _startup_journal_cargo_evidence(
     entry: Dict[str, Any], state: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Find deliveries after the latest ship inventory in EDMC's current journal."""
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Find trailing deliveries and whether the journal confirms an empty ship hold."""
     cutoff = _journal_parse_timestamp(entry)
     if cutoff is None:
-        return []
+        return [], False
     sidecar = state.get("CargoJSON")
     snapshot_time = _journal_parse_timestamp(sidecar) if isinstance(sidecar, dict) else None
     contributions = []
     for timestamp, _, _, row in reversed(_current_journal_cargo_rows()):
         if timestamp > cutoff:
             continue
-        if row.get("event") != "ColonisationContribution" or (snapshot_time and timestamp < snapshot_time):
+        if snapshot_time and timestamp < snapshot_time:
             break
+        if row.get("event") != "ColonisationContribution":
+            journal_empty = row.get("event") == "Cargo" and complete_cargo_inventory(row) == {}
+            return contributions, journal_empty
         contributions.append(row)
-    return contributions
+    return contributions, False
 
 
 def _current_journal_cargo_rows() -> List[Tuple[datetime, int, int, Dict[str, Any]]]:
@@ -457,10 +460,18 @@ def _current_journal_cargo_rows() -> List[Tuple[datetime, int, int, Dict[str, An
         except (OSError, UnicodeError):
             logger.debug("Could not read the active Elite journal", exc_info=True)
             return []
-    journal_dir = _elite_journal_dir()
+    journal_dir = _configured_journal_dir()
     if journal_dir:
         return _scan_recent_journal_entries(journal_dir, predicate=_startup_cargo_boundary, limit=1)
     return []
+
+
+def _configured_journal_dir() -> Optional[str]:
+    try:
+        journal_dir = config.get_str('journaldir') or getattr(config, 'default_journal_dir', None)
+    except CONFIG_READ_ERRORS:
+        return None
+    return os.path.expanduser(journal_dir) if journal_dir else None
 
 
 def _system_address_from_edmc_snapshot(
@@ -1923,7 +1934,6 @@ class RavencolonialPlugin:
     ) -> None:
         """Sync dock and Fleet Carrier context on EDMC synthesized StartUp events."""
         logger.info("StartUp event - system: %s, station: %s, docked: %s", system, station, entry.get("Docked"))
-        self._journal_handle_session_boundary(entry)
         self._seed_current_ship_cargo(entry, state or {})
         self.set_current_system_address(entry.get("SystemAddress"))
         if entry.get("StarPos") is not None:
@@ -1942,11 +1952,15 @@ class RavencolonialPlugin:
 
     def _seed_current_ship_cargo(self, entry: Dict[str, Any], state: Dict[str, Any]) -> None:
         tracker = self.fc_handler.ship_cargo_tracker
-        if self._ship_cargo_known or not tracker.is_main_ship(state):
+        if not tracker.is_main_ship(state):
             return
-        contributions = _trailing_construction_contributions(entry, state)
+        if self._ship_cargo_known:
+            if entry.get("event") == "StartUp":
+                self._queue_publish_current_ship(state, "StartUp", journal_timestamp=entry.get("timestamp"))
+            return
+        contributions, journal_empty = _startup_journal_cargo_evidence(entry, state)
         with self.fc_handler._cargo_state_lock:
-            cargo = tracker.seed_ship_cargo(state, contributions)
+            cargo = tracker.seed_ship_cargo(state, contributions, journal_empty=journal_empty)
         if cargo is not None:
             self._ship_cargo_from_contribution = bool(contributions)
             self._publish_observed_ship_cargo(entry, state, cargo)
@@ -1990,11 +2004,7 @@ class RavencolonialPlugin:
         self, entry: Dict[str, Any], state: Optional[Dict[str, Any]],
     ) -> Tuple[Optional[Dict[str, int]], bool]:
         """Read a matching complete file; the tracker alone decides whether the observation is usable."""
-        try:
-            journal_dir = config.get_str('journaldir') or getattr(config, 'default_journal_dir', None)
-        except CONFIG_READ_ERRORS:
-            journal_dir = None
-        snapshot = read_market_cargo_snapshot(entry, journal_dir)
+        snapshot = read_market_cargo_snapshot(entry, _configured_journal_dir())
         return snapshot, snapshot is not None
 
     def _journal_handle_cargo_transfer(self, entry: Dict[str, Any], *, state: Dict[str, Any]) -> None:
