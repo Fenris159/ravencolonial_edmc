@@ -29,8 +29,7 @@ This map traces journal/CAPI actions to the plugin's current RavenColonial API c
 - **Endpoint used for FC state impact:** `PATCH /api/fc/{marketId}/cargo`
   - Applies negative deltas to FC when cargo goes into player ship (`-count`).
 - **No direct "player cargo transfer" endpoint** is called for this transfer event itself.
-- **Related player hold snapshot endpoint (separate feature):**
-  - `POST /api/cmdr/currentShip` is sent on `Cargo`/`Loadout`/`SetUserShipName` when enabled (not a transfer transaction endpoint).
+- **Player hold snapshot:** `POST /api/cmdr/currentShip` syncs the known hold on EDMC `StartUp`, on cargo or ship changes, and on flight events when the last upload is stale. It requires an API key and honors commander ship cargo stealth.
 
 ### 3) Cargo transferred into port/settlement/build/construction site
 
