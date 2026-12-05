@@ -11,12 +11,38 @@ from typing import Any, Mapping, Optional
 from .api.client import normalize_commodity_key
 
 
-def _state_exempt_ship_mutation(entry: Mapping[str, Any]) -> bool:
+def cargo_change_missing_from_edmc(entry: Mapping[str, Any]) -> bool:
     """Return True when EDMC does not mirror this event's cargo delta into state['Cargo']."""
     event = entry.get('event')
     if event == 'ColonisationContribution':
         return True
     return event == 'SearchAndRescue' and not isinstance(entry.get('Items'), list)
+
+
+def main_ship_from_journal(entry: Mapping[str, Any]) -> Optional[bool]:
+    """Return the vehicle mode established by this row, if any."""
+    event = entry.get('event')
+    if event == 'LoadGame':
+        ship = str(entry.get('Ship') or '').lower()
+        return not any(kind in ship for kind in ('suit', 'buggy', 'fighter'))
+    if event in {'LaunchSRV', 'LaunchFighter'} and entry.get('PlayerControlled') is not False:
+        return False
+    if event in {'Disembark', 'JoinACrew'}:
+        return False
+    if event in {'DockSRV', 'DockFighter', 'QuitACrew'}:
+        return True
+    if event == 'Embark':
+        return not any(entry.get(key) for key in ('SRV', 'Taxi', 'Multicrew'))
+    return None
+
+
+def ship_cargo_sidecar(state: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """Return a complete EDMC sidecar for the main ship."""
+    sidecar = state.get('CargoJSON')
+    if (isinstance(sidecar, Mapping) and sidecar.get('Vessel') == 'Ship'
+            and complete_cargo_inventory(sidecar) is not None):
+        return sidecar
+    return None
 
 
 def _startup_ship_cargo(state: Mapping[str, Any], *, journal_empty: bool) -> Optional[dict[str, int]]:
@@ -184,23 +210,23 @@ class CarrierShipCargoTracker:
         return None if self._ship is None else dict(self._ship)
 
     def seed_ship_cargo(
-        self, state: Mapping[str, Any], contributions: list[dict[str, Any]], *, journal_empty: bool,
+        self, state: Mapping[str, Any], missed_changes: list[dict[str, Any]], *, journal_empty: bool,
     ) -> Optional[dict[str, int]]:
         """Seed from EDMC's hold after accounting for deliveries since the last ship inventory."""
         if not self.is_main_ship(state) or (cargo := _startup_ship_cargo(state, journal_empty=journal_empty)) is None:
             return None
-        for contribution in contributions:
-            _add_signed(cargo, self._ship_changes(contribution))
+        for entry in missed_changes:
+            _add_signed(cargo, self._ship_changes(entry))
         self.reset(cargo)
         return self.current_ship_cargo()
 
     def reset_dock(self, fallback: Optional[Mapping[str, Any]] = None) -> None:
         """Clear carrier reconciliation while retaining the last ship observation."""
-        ship, stamp = self._ship, self._ship_time
+        ship, stamp, complete = self._ship, self._ship_time, self._ship_complete
         known, ambiguous, trusted = self._ship_known, self._ship_ambiguous, self._ship_trusted
         self.reset(ship if ship is not None and not (known or ambiguous or not trusted) else fallback)
         if ship is not None:
-            self._ship, self._ship_time = ship, stamp
+            self._ship, self._ship_time, self._ship_complete = ship, stamp, complete
             self._ship_known, self._ship_ambiguous, self._ship_trusted = known, ambiguous, trusted
 
     def promote_to_bank(self, *, had_deferred_trades: bool = False) -> None:
@@ -253,29 +279,18 @@ class CarrierShipCargoTracker:
             self.in_main_ship = in_main_ship
             self.reset_dock()
 
-    def _observe_journal_vehicle(self, event: Any, entry: Mapping[str, Any]) -> None:
-        if event in {'LaunchSRV', 'LaunchFighter'} and entry.get('PlayerControlled') is not False:
-            self._set_main_ship(False)
-        elif event in {'Disembark', 'JoinACrew'}:
-            self._set_main_ship(False)
-        elif event in {'DockSRV', 'DockFighter', 'QuitACrew'}:
-            self._set_main_ship(True)
-        elif event == 'Embark':
-            self._set_main_ship(not any(entry.get(key) for key in ('SRV', 'Taxi', 'Multicrew')))
-
     def observe_journal(self, entry: Mapping[str, Any], state: Mapping[str, Any], market_id: Any) -> None:
         """Consume context changes only; process owns every movement exactly once."""
         event = entry.get('event')
+        in_main_ship = main_ship_from_journal(entry)
+        if in_main_ship is not None:
+            self._set_main_ship(in_main_ship)
         if event in {'LoadGame', 'ShutDown', 'ShipyardSwap', 'ShipyardBuy'}:
             self.reset()
-            if event == 'LoadGame':
-                ship = str(entry.get('Ship') or '').lower()
-                self.in_main_ship = not any(kind in ship for kind in ('suit', 'buggy', 'fighter'))
         elif event == 'Died' and self.is_main_ship(state):
             self.reset({})
             self._ship_time = _event_time(entry.get('timestamp'))
         else:
-            self._observe_journal_vehicle(event, entry)
             self._observe_dock_context(event, entry, state, market_id)
 
     def _observe_dock_context(
@@ -468,9 +483,14 @@ class CarrierShipCargoTracker:
         self, entry: Mapping[str, Any], state: Mapping[str, Any], stamp: Optional[float],
         changes: Mapping[str, int], *, allow_unseeded: bool,
     ) -> Optional[dict[str, int]]:
-        if self._pending is not None or not self._partial_stamp_allowed(stamp, allow_same_second=True):
+        if self._pending is not None:
             return None
-        state_exempt = _state_exempt_ship_mutation(entry)
+        state_exempt = cargo_change_missing_from_edmc(entry)
+        sidecar = ship_cargo_sidecar(state) if state_exempt else None
+        covered_by_sidecar = sidecar is not None and _event_time(sidecar.get('timestamp')) == stamp
+        allow_same_second = not self._ship_complete or (state_exempt and not covered_by_sidecar)
+        if not self._partial_stamp_allowed(stamp, allow_same_second=allow_same_second):
+            return None
         if self._ship is None and allow_unseeded and not state_exempt:
             raw = state.get('Cargo')
             return (cargo_counts(raw) or None) if isinstance(raw, Mapping) else None

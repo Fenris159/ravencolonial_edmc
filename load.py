@@ -11,7 +11,7 @@ import myNotebook
 from config import appname, config
 from companion import CAPIData
 from collections import deque
-from typing import Optional, Dict, Any, List, Union, Tuple, Deque, Callable
+from typing import Optional, Dict, Any, List, Union, Tuple, Deque, Callable, Mapping
 from threading import Thread, Lock
 from datetime import datetime, timezone
 import queue
@@ -60,7 +60,13 @@ from .plugin_config import PluginConfig, edmc_log_path_hint
 from .station_names import normalize_dock_station_name
 from .dock_state_sync import apply_plugin_dock_fields_from_edmc_state
 from .pending_carrier_deliveries import PendingCarrierDeliveries
-from .carrier_cargo_tracking import complete_cargo_inventory, read_market_cargo_snapshot
+from .carrier_cargo_tracking import (
+    cargo_change_missing_from_edmc,
+    complete_cargo_inventory,
+    main_ship_from_journal,
+    read_market_cargo_snapshot,
+    ship_cargo_sidecar,
+)
 from .site_market_id_repair import (
     dock_context_skips_market_id_repair,
     market_id_is_player_colony_station,
@@ -253,7 +259,7 @@ def schedule_after(
         return None
 
 
-def _journal_parse_timestamp(entry: Dict[str, Any]) -> Optional[datetime]:
+def _journal_parse_timestamp(entry: Mapping[str, Any]) -> Optional[datetime]:
     raw = entry.get("timestamp")
     if not raw or not isinstance(raw, str):
         return None
@@ -422,33 +428,43 @@ def _scan_recent_journal_entries(
     return candidates
 
 
-def _startup_cargo_boundary(entry: Dict[str, Any]) -> bool:
+def _startup_cargo_row(entry: Dict[str, Any]) -> bool:
     event = entry.get("event")
-    return event in {"ColonisationContribution", "LoadGame", "ShutDown", "ShipyardSwap", "ShipyardBuy", "Died"} or (
-        event == "Cargo" and entry.get("Vessel") == "Ship"
+    return (
+        cargo_change_missing_from_edmc(entry)
+        or main_ship_from_journal(entry) is not None
+        or event in {"ShutDown", "ShipyardSwap", "ShipyardBuy", "Died"}
+        or (event == "Cargo" and entry.get("Vessel") == "Ship" and complete_cargo_inventory(entry) is not None)
     )
 
 
 def _startup_journal_cargo_evidence(
     entry: Dict[str, Any], state: Dict[str, Any],
 ) -> Tuple[List[Dict[str, Any]], bool]:
-    """Find trailing deliveries and whether the journal confirms an empty ship hold."""
+    """Find unapplied cargo changes and whether the journal confirms an empty ship hold."""
     cutoff = _journal_parse_timestamp(entry)
     if cutoff is None:
         return [], False
-    sidecar = state.get("CargoJSON")
-    snapshot_time = _journal_parse_timestamp(sidecar) if isinstance(sidecar, dict) else None
-    contributions = []
-    for timestamp, _, _, row in reversed(_current_journal_cargo_rows()):
+    sidecar = ship_cargo_sidecar(state)
+    snapshot_time = _journal_parse_timestamp(sidecar) if sidecar is not None else None
+    missed_changes = []
+    journal_empty = False
+    in_main_ship = True
+    for timestamp, _, _, row in _current_journal_cargo_rows():
         if timestamp > cutoff:
             continue
-        if snapshot_time and timestamp < snapshot_time:
-            break
-        if row.get("event") != "ColonisationContribution":
-            journal_empty = row.get("event") == "Cargo" and complete_cargo_inventory(row) == {}
-            return contributions, journal_empty
-        contributions.append(row)
-    return contributions, False
+        event = row.get("event")
+        mode = main_ship_from_journal(row)
+        if mode is not None:
+            in_main_ship = mode
+        if (event in {"Cargo", "LoadGame", "ShutDown", "ShipyardSwap", "ShipyardBuy"}
+                or (event == "Died" and in_main_ship)):
+            missed_changes.clear()
+            journal_empty = event == "Cargo" and row.get("Count") == 0
+        # A complete sidecar can already include a journal event from the same second.
+        elif cargo_change_missing_from_edmc(row) and (snapshot_time is None or timestamp > snapshot_time):
+            missed_changes.append(row)
+    return missed_changes, journal_empty
 
 
 def _current_journal_cargo_rows() -> List[Tuple[datetime, int, int, Dict[str, Any]]]:
@@ -456,13 +472,13 @@ def _current_journal_cargo_rows() -> List[Tuple[datetime, int, int, Dict[str, An
     logfile = getattr(monitor, "logfile", None)
     if isinstance(logfile, str) and logfile:
         try:
-            return _scan_journal_file(logfile, 0, None, _startup_cargo_boundary)
+            return _scan_journal_file(logfile, 0, None, _startup_cargo_row)
         except (OSError, UnicodeError):
             logger.debug("Could not read the active Elite journal", exc_info=True)
             return []
     journal_dir = _configured_journal_dir()
     if journal_dir:
-        return _scan_recent_journal_entries(journal_dir, predicate=_startup_cargo_boundary, limit=1)
+        return _scan_recent_journal_entries(journal_dir, predicate=_startup_cargo_row, limit=1)
     return []
 
 
@@ -1958,11 +1974,12 @@ class RavencolonialPlugin:
             if entry.get("event") == "StartUp":
                 self._queue_publish_current_ship(state, "StartUp", journal_timestamp=entry.get("timestamp"))
             return
-        contributions, journal_empty = _startup_journal_cargo_evidence(entry, state)
+        missed_changes, journal_empty = _startup_journal_cargo_evidence(entry, state)
         with self.fc_handler._cargo_state_lock:
-            cargo = tracker.seed_ship_cargo(state, contributions, journal_empty=journal_empty)
+            cargo = tracker.seed_ship_cargo(state, missed_changes, journal_empty=journal_empty)
         if cargo is not None:
-            self._ship_cargo_from_contribution = bool(contributions)
+            self._ship_cargo_from_contribution = any(row.get("event") == "ColonisationContribution"
+                                                     for row in missed_changes)
             self._publish_observed_ship_cargo(entry, state, cargo)
 
     def _apply_docked_startup_context(

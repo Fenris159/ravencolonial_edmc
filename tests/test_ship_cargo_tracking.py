@@ -9,7 +9,29 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import settle_commander_links
+from conftest import settle_commander_links
+
+
+def test_same_second_sale_already_in_ship_snapshot_is_not_applied_twice(
+    edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The complete ship observation covers the same-second callback when no sidecar can distinguish it."""
+    h = _make_ship_harness(edmc_plugin, monkeypatch)
+    stamp = "2026-12-05T00:00:02Z"
+    state = _ship_state({"steel": 30}, docked=True, station_type="Orbis", market_id=202)
+    h.load.journal_entry("Alpha", False, "Sol", "Orbis", {
+        "event": "Docked", "timestamp": "2026-12-05T00:00:01Z", "MarketID": 202, "StationType": "Orbis",
+    }, state)
+    h.load.journal_entry("Alpha", False, "Sol", "Orbis", {
+        "event": "Cargo", "timestamp": stamp, "Vessel": "Ship", "Count": 30,
+        "Inventory": [{"Name": "steel", "Count": 30}],
+    }, state)
+    h.load.journal_entry("Alpha", False, "Sol", "Orbis", {
+        "event": "MarketSell", "timestamp": stamp, "MarketID": 202, "Type": "steel", "Count": 20,
+    }, {**state, "Cargo": {"steel": 10}})
+    settle_commander_links(h.plugin)
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{"steel": 30}]
 
 
 def _drain(plugin: Any) -> None:
@@ -1106,3 +1128,46 @@ def test_startup_after_contribution_subtracts_missed_journal_delivery(
 
     assert h.plugin.cargo == {"steel": 50}
     assert [item["cargo"] for item in h.published] == [{"steel": 60}, {"steel": 50}]
+
+
+@pytest.mark.parametrize("scenario", ["sparse-inventory", "on-foot-death", "covered-delivery", "rescue"])
+def test_startup_reconciles_only_uncovered_cargo_changes(
+    edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str,
+) -> None:
+    """Startup keeps the latest verified inventory and replays only the missing changes after it."""
+    h = _make_ship_harness(edmc_plugin, monkeypatch)
+    monkeypatch.setattr(h.load.config, "get_str", lambda key: {
+        "journaldir": str(tmp_path), "ravencolonial_api_key": "test-key",
+    }.get(key, ""))
+    commodity, initial = ("occupiedcryopod", 3) if scenario == "rescue" else ("steel", 100)
+    amount_remaining = 1 if scenario == "rescue" else 60
+    stamp = "2026-12-05T00:00:02Z"
+    snapshot = {
+        "event": "Cargo", "timestamp": "2026-12-05T00:00:01Z", "Vessel": "Ship", "Count": initial,
+        "Inventory": [{"Name": commodity, "Count": initial}],
+    }
+    mutation = {"event": "ColonisationContribution", "timestamp": stamp,
+                "Contributions": [{"Name": "steel", "Amount": 40}]}
+    if scenario == "rescue":
+        mutation = {"event": "SearchAndRescue", "timestamp": stamp, "Name": commodity, "Count": 2}
+    rows = [snapshot, mutation]
+    current = initial
+    if scenario == "sparse-inventory":
+        rows.append({"event": "Cargo", "timestamp": "2026-12-05T00:00:03Z", "Vessel": "Ship", "Count": 60})
+    elif scenario == "on-foot-death":
+        rows.extend({"event": event, "timestamp": f"2026-12-05T00:00:0{second}Z"}
+                    for second, event in enumerate(("Disembark", "Died", "Embark"), start=3))
+    elif scenario == "covered-delivery":
+        snapshot = {**snapshot, "timestamp": stamp, "Count": 60, "Inventory": [{"Name": "steel", "Count": 60}]}
+        current = 60
+    (tmp_path / "Journal.2026-12-05T000000.01.log").write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8",
+    )
+    h.load.journal_entry(
+        "Alpha", False, "Sol", "",
+        {"event": "StartUp", "timestamp": "2026-12-05T00:00:07Z", "Docked": False},
+        _ship_state({commodity: current}, extra={"CargoJSON": snapshot}),
+    )
+    settle_commander_links(h.plugin)
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{commodity: amount_remaining}]
