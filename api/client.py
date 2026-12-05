@@ -1035,14 +1035,14 @@ class RavencolonialAPIClient:
         """Connect timeouts happen before transmission; other transport failures may follow a commit."""
         return getattr(self._fc_supply_failure, "unsent", False)
 
-    def publish_current_ship(self, payload: Dict[str, Any]) -> bool:
+    def publish_current_ship(self, payload: Dict[str, Any], *, api_key: Optional[str] = None) -> bool:
         """
         POST /api/cmdr/currentShip with Cmdr-shaped JSON body (``cmdr``, ``name``, ``type``,.
 
         ``maxCargo``, ``cargo`` map). Auth: ``rcc-key`` only, matching SrvSurvey
         ``RavenColonial.publishCurrentShip``.
         """
-        api_key = str(getattr(self, "api_key", "") or "").strip()
+        api_key = str((self.api_key if api_key is None else api_key) or "").strip()
         if not api_key:
             logger.debug("publish_current_ship skipped: no API key")
             return False
@@ -1058,7 +1058,7 @@ class RavencolonialAPIClient:
                 json=body,
                 headers=headers,
                 timeout=15,
-                retry_read_timeout=True,
+                max_attempts=1,
             )
             if not response.ok:
                 logger.warning(
