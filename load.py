@@ -84,7 +84,7 @@ _UPDATE_ERRORS = HTTP_CLIENT_ERRORS + UPDATE_PATH_ERRORS + (zipfile.BadZipFile, 
 
 # Plugin metadata
 plugin_name = os.path.basename(os.path.dirname(__file__))
-plugin_version = "1.8.7"
+plugin_version = "1.8.8"
 # Exposed for EDMC plug.get_version() / Plugin Browser (see PLUGINS.md)
 VERSION = plugin_version
 
@@ -529,12 +529,17 @@ class RavencolonialPlugin:
         self.faction_name: Optional[str] = None
         self.cargo: Dict[str, int] = {}
         self.last_cargo: Dict[str, int] = {}
+        self._ship_cargo_known: bool = False
+        self._ship_cargo_from_contribution = False
         # Commander ship snapshot for POST /api/cmdr/currentShip (SrvSurvey parity)
         self.ship_display_name: Optional[str] = None
         self.ship_ident: Optional[str] = None
         self.ship_type: Optional[str] = None
         self.ship_cargo_capacity: Optional[int] = None
         self._last_current_ship_sig: Optional[str] = None
+        self._last_current_ship_published_at: Optional[float] = None
+        self._current_ship_dedup_ttl_s: float = 300.0
+        self._ship_publish_generation = 0
         self._ship_publish_lock = Lock()
         self._pending_ship_publications = 0
         self.construction_depot_data: Optional[Dict[str, Any]] = None  # Full ColonisationConstructionDepot event
@@ -676,11 +681,13 @@ class RavencolonialPlugin:
         self.fc_handler.owner_capacities = dict(previous_handler.owner_capacities)
         self.cargo = {}
         self.last_cargo = {}
+        self._ship_cargo_known = False
+        self._ship_cargo_from_contribution = False
         self.ship_display_name = None
         self.ship_ident = None
         self.ship_type = None
         self.ship_cargo_capacity = None
-        self._last_current_ship_sig = None
+        self._invalidate_current_ship_sig()
         self._last_edmc_state = None
         self.current_system_address = None
         self.current_market_id = None
@@ -831,9 +838,9 @@ class RavencolonialPlugin:
         if ident is not None:
             sid = str(ident).strip()
             self.ship_ident = sid if sid else None
-        sn = entry.get("ShipName")
-        if sn and str(sn).strip() not in ("", " "):
-            self.ship_display_name = str(sn).strip()
+        if "ShipName" in entry:
+            sn = entry.get("ShipName")
+            self.ship_display_name = str(sn).strip() if sn and str(sn).strip() not in ("", " ") else None
 
     def _build_current_ship_payload(self, state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """Body for POST /api/cmdr/currentShip; None if API key, cmdr, or ship metadata is missing."""
@@ -848,10 +855,8 @@ class RavencolonialPlugin:
             merged["CargoCapacity"] = self.ship_cargo_capacity
         if self.ship_type:
             merged["ShipType"] = self.ship_type
-        if self.ship_ident is not None:
-            merged["ShipIdent"] = self.ship_ident
-        if self.ship_display_name:
-            merged["ShipName"] = self.ship_display_name
+        merged["ShipIdent"] = self.ship_ident
+        merged["ShipName"] = self.ship_display_name
 
         max_cargo = merged.get("CargoCapacity")
         if max_cargo is None:
@@ -874,6 +879,33 @@ class RavencolonialPlugin:
             "cargo": cargo_norm,
         }
 
+    def _is_current_ship_sig_fresh_locked(self, sig: str, now: float) -> bool:
+        if sig != self._last_current_ship_sig or self._last_current_ship_published_at is None:
+            return False
+        return (now - self._last_current_ship_published_at) < self._current_ship_dedup_ttl_s
+
+    def _invalidate_current_ship_sig(self) -> None:
+        with self._ship_publish_lock:
+            self._last_current_ship_sig = None
+            self._last_current_ship_published_at = None
+            self._ship_publish_generation += 1
+
+    @staticmethod
+    def _ship_upload_hidden(from_contribution: bool) -> bool:
+        if from_contribution and _stealth_construction_reporting():
+            return True
+        try:
+            return config.get_bool("ravencolonial_stealth_ship_cargo")
+        except CONFIG_READ_ERRORS:
+            return False
+
+    def _skip_ship_upload_locked(self, sig: str, *, keepalive: bool, empty: bool) -> bool:
+        if self._pending_ship_publications:
+            return keepalive
+        if keepalive and empty and sig == self._last_current_ship_sig:
+            return True
+        return self._is_current_ship_sig_fresh_locked(sig, time.monotonic())
+
     def _queue_publish_current_ship(
         self,
         state: Optional[Dict[str, Any]],
@@ -881,37 +913,28 @@ class RavencolonialPlugin:
         *,
         journal_timestamp: Optional[Any] = None,
         cargo_delta: Optional[Dict[str, int]] = None,
+        only_if_stale: bool = False,
     ) -> None:
         """Enqueue POST /api/cmdr/currentShip when cargo or ship identity changes (SrvSurvey parity)."""
-        try:
-            if config.get_bool("ravencolonial_stealth_ship_cargo"):
-                logger.debug("Ship cargo stealth: skip publish current ship (%s)", reason)
-                return
-        except CONFIG_READ_ERRORS:
-            # Stealth prefs unavailable: default to publishing ship cargo.
-            pass
+        if not self._ship_cargo_known or not self.fc_handler.ship_cargo_tracker.is_main_ship(state):
+            return
+        from_contribution = self._ship_cargo_from_contribution
+        if self._ship_upload_hidden(from_contribution):
+            return
 
         payload = self._build_current_ship_payload(state)
         if not payload:
             logger.debug("publish current ship skipped (%s): incomplete context", reason)
             return
 
-        sig = json.dumps(payload, sort_keys=True, default=str)
-        with self._ship_publish_lock:
-            unchanged = sig == self._last_current_ship_sig and self._pending_ship_publications == 0
-            if not unchanged:
-                self._pending_ship_publications += 1
-        if unchanged:
-            cargo = _normalize_cargo_map(payload.get("cargo") or {})
-            logger.debug(
-                "publish current ship skipped (%s): unchanged timestamp=%s cargo=%s total=%s",
-                reason,
-                journal_timestamp,
-                cargo,
-                _cargo_total(cargo),
-            )
-            return
         cargo = _normalize_cargo_map(payload.get("cargo") or {})
+        sig = json.dumps(payload, sort_keys=True, default=str)
+        api_key = self.api_client.api_key
+        with self._ship_publish_lock:
+            if self._skip_ship_upload_locked(sig, keepalive=only_if_stale, empty=not cargo):
+                return
+            generation = self._ship_publish_generation
+            self._pending_ship_publications += 1
         logger.debug(
             "Queue current ship publish (%s): timestamp=%s delta=%s cargo=%s total=%s maxCargo=%s ship=%s",
             reason,
@@ -929,6 +952,9 @@ class RavencolonialPlugin:
             reason,
             journal_timestamp,
             cargo_delta or {},
+            generation=generation,
+            api_key=api_key,
+            from_contribution=from_contribution,
         )
 
     def _run_publish_current_ship_payload(
@@ -938,6 +964,10 @@ class RavencolonialPlugin:
         reason: str = "unknown",
         journal_timestamp: Optional[Any] = None,
         cargo_delta: Optional[Dict[str, int]] = None,
+        *,
+        generation: Optional[int] = None,
+        api_key: Optional[str] = None,
+        from_contribution: bool = False,
     ) -> None:
         cargo = _normalize_cargo_map(payload.get("cargo") or {})
         logger.debug(
@@ -953,22 +983,22 @@ class RavencolonialPlugin:
         published = False
         attempted = False
         try:
-            try:
-                stealth = config.get_bool("ravencolonial_stealth_ship_cargo")
-            except CONFIG_READ_ERRORS:
-                stealth = False
             with self._ship_publish_lock:
-                duplicate = sig == self._last_current_ship_sig
-            if not stealth and not duplicate:
+                current_generation = self._ship_publish_generation if generation is None else generation
+                if current_generation != self._ship_publish_generation:
+                    return
+                duplicate = self._is_current_ship_sig_fresh_locked(sig, time.monotonic())
+            if not duplicate and not self._ship_upload_hidden(from_contribution):
                 attempted = True
-                published = self.api_client.publish_current_ship(payload)
+                credentials = {} if api_key is None else {"api_key": api_key}
+                published = self.api_client.publish_current_ship(payload, **credentials)
         finally:
             with self._ship_publish_lock:
-                self._pending_ship_publications -= 1
-                if published:
-                    self._last_current_ship_sig = sig
-                elif attempted:
-                    self._last_current_ship_sig = None
+                if generation is not None:
+                    self._pending_ship_publications -= 1
+                if attempted and current_generation == self._ship_publish_generation:
+                    self._last_current_ship_sig = sig if published else None
+                    self._last_current_ship_published_at = time.monotonic() if published else None
 
     def _handle_commander_market_trade(
         self,
@@ -1519,6 +1549,7 @@ class RavencolonialPlugin:
 
     def apply_saved_prefs_credentials(self, api_key: str, stealth_enabled: bool, effective_cmdr: str) -> None:
         """Apply trimmed API credentials, stealth toggle, and immediate delivery recovery."""
+        self._invalidate_current_ship_sig()
         if effective_cmdr:
             self.api_client.set_credentials(effective_cmdr, api_key)
         else:
@@ -1531,6 +1562,7 @@ class RavencolonialPlugin:
                 handler._next_delivery_recovery = 0.0
                 handler._next_link_refresh_retry = 0.0
                 handler.maybe_queue_delivery_recovery()
+            self._queue_publish_current_ship(self._last_edmc_state, "PrefsSaved")
 
     def maybe_refresh_fc_links_for_carrier(self, market_id: int, *, handler: Any = None) -> bool:
         """Refresh commander/project carrier links off the UI thread when docking at an unknown FC."""
@@ -1710,7 +1742,9 @@ class RavencolonialPlugin:
         if self.is_construction_ship or docked_fc:
             self._track_all_refresh_on_qualifying_undock = True
 
-    def _journal_handle_docked(self, entry: Dict[str, Any], *, station: str) -> None:
+    def _journal_handle_docked(
+        self, entry: Dict[str, Any], *, station: str, state: Optional[Dict[str, Any]] = None,
+    ) -> None:
         logger.info(f"Docked at {station}, MarketID: {entry.get('MarketID')}")
         self.current_market_id = entry.get('MarketID')
         self.set_current_system_address(entry.get('SystemAddress'))
@@ -1733,6 +1767,9 @@ class RavencolonialPlugin:
 
         self.update_status(i18n.trf("Docked at {station}", station=station))
         self.maybe_queue_site_market_id_repair(entry)
+        self._queue_publish_current_ship(
+            state, "Docked", journal_timestamp=entry.get("timestamp"), only_if_stale=True,
+        )
 
     def _journal_handle_carrier_stats(self, entry: Dict[str, Any]) -> None:
         try:
@@ -1764,7 +1801,9 @@ class RavencolonialPlugin:
         except (TypeError, ValueError, AttributeError, KeyError):
             logger.warning("journal CarrierLocation handling failed", exc_info=True)
 
-    def _journal_handle_undocked(self, entry: Dict[str, Any], *, station: str) -> None:
+    def _journal_handle_undocked(
+        self, entry: Dict[str, Any], *, station: str, state: Optional[Dict[str, Any]] = None,
+    ) -> None:
         left_station = entry.get('StationName') or station or i18n.tr("Unknown")
         logger.info(f"Undocked from {left_station}")
         self.is_docked = False
@@ -1773,15 +1812,18 @@ class RavencolonialPlugin:
         self._bodies_fetched = False
         self.clear_depot_deduplication()
         self.invalidate_project_location_cache()
-        self.fc_handler.clear_dock_context()
+        self.fc_handler.clear_dock_context(preserve_ship=True)
         self.update_status(i18n.trf("Undocked from {station}", station=left_station))
         self.update_create_button()
         if getattr(self, "_track_all_refresh_on_qualifying_undock", False):
             self._track_all_refresh_on_qualifying_undock = False
             self.refresh_track_all_projects_if_selected("qualifying undock")
+        self._queue_publish_current_ship(
+            state, "Undocked", journal_timestamp=entry.get("timestamp"), only_if_stale=True,
+        )
 
     def _journal_handle_location(
-        self, entry: Dict[str, Any], *, station: str, system: str
+        self, entry: Dict[str, Any], *, station: str, system: str, state: Optional[Dict[str, Any]] = None,
     ) -> None:
         logger.info(f"Location event - system: {system}, station: {station}")
         self.set_current_system_address(entry.get('SystemAddress'))
@@ -1813,8 +1855,11 @@ class RavencolonialPlugin:
             self.current_market_id = None
             self.invalidate_project_location_cache()
             self.clear_depot_deduplication()
-            self.fc_handler.clear_dock_context()
+            self.fc_handler.clear_dock_context(preserve_ship=True)
             self.update_create_button()
+        self._queue_publish_current_ship(
+            state, "Location", journal_timestamp=entry.get("timestamp"), only_if_stale=True,
+        )
 
     def _journal_handle_cargo_depot(self, entry: Dict[str, Any]) -> None:
         if _stealth_construction_reporting():
@@ -1849,8 +1894,12 @@ class RavencolonialPlugin:
             self.station_type = None
             self.invalidate_project_location_cache()
             self.clear_depot_deduplication()
-            self.fc_handler.clear_dock_context()
+            self.fc_handler.clear_dock_context(preserve_ship=True)
             self.update_create_button()
+        self._journal_handle_session_boundary(entry)
+        cargo = self.fc_handler.ship_cargo_tracker.current_ship_cargo()
+        if cargo is not None:
+            self._publish_observed_ship_cargo(entry, state or {}, cargo)
 
     def _apply_docked_startup_context(
         self, entry: Dict[str, Any], *, station: str, state: Optional[Dict[str, Any]],
@@ -1915,33 +1964,22 @@ class RavencolonialPlugin:
     ) -> None:
         previous = _normalize_cargo_map(dict(self.cargo or {}))
         self.cargo = dict(cargo)
-        self._queue_publish_current_ship(state, str(entry.get("event")), journal_timestamp=entry.get("timestamp"),
+        self._ship_cargo_known = True
+        event = str(entry.get("event"))
+        if event in {"Cargo", "Died"}:
+            self._ship_cargo_from_contribution = False
+        if event == "ColonisationContribution" and self.cargo != previous:
+            self._ship_cargo_from_contribution = True
+        self._queue_publish_current_ship(state, event, journal_timestamp=entry.get("timestamp"),
                                          cargo_delta=_cargo_count_diff(previous, self.cargo))
         self.refresh_build_overlay()
 
     def _journal_handle_cargo(self, entry: Dict[str, Any], *, state: Dict[str, Any]) -> None:
-        previous_cargo = _normalize_cargo_map(dict(self.cargo or {}))
         count = int(entry.get("Count", 0) or 0)
         current_cargo, complete = self._cargo_observation(entry, state, count)
         decision = self.fc_handler.process_cargo_event(entry, state or {}, current_cargo, complete)
-        self.cargo = decision.ship if decision.ship is not None else previous_cargo
-        current_cargo = _normalize_cargo_map(dict(self.cargo or {}))
-        diff_cmdr = _cargo_count_diff(previous_cargo, current_cargo)
-        logger.debug(
-            "Commander cargo snapshot from Cargo: timestamp=%s count=%s delta=%s cargo=%s total=%s",
-            entry.get("timestamp"),
-            count,
-            diff_cmdr,
-            current_cargo,
-            _cargo_total(current_cargo),
-        )
-        self._queue_publish_current_ship(
-            state,
-            "Cargo",
-            journal_timestamp=entry.get("timestamp"),
-            cargo_delta=diff_cmdr,
-        )
-        self.refresh_build_overlay()
+        if decision.ship is not None:
+            self._publish_observed_ship_cargo(entry, state or {}, decision.ship)
 
     @staticmethod
     def _cargo_observation(
@@ -1964,8 +2002,6 @@ class RavencolonialPlugin:
         ship_raw = str(entry.get('Ship', '')).lower()
         if 'fighter' not in ship_raw and 'buggy' not in ship_raw:
             self._refresh_ship_from_loadout_entry(entry)
-            if state is not None:
-                self._refresh_ship_from_state(state)
             self._queue_publish_current_ship(
                 state,
                 "Loadout",
@@ -1974,8 +2010,9 @@ class RavencolonialPlugin:
             self.refresh_build_overlay()
 
     def _journal_handle_set_user_ship_name(self, entry: Dict[str, Any], *, state: Dict[str, Any]) -> None:
-        if entry.get('UserShipName') and str(entry.get('UserShipName')).strip() not in ('', ' '):
-            self.ship_display_name = str(entry['UserShipName']).strip()
+        if 'UserShipName' in entry:
+            name = entry.get('UserShipName')
+            self.ship_display_name = str(name).strip() if name and str(name).strip() not in ('', ' ') else None
         if 'UserShipId' in entry:
             uid = entry.get('UserShipId')
             self.ship_ident = str(uid).strip() if uid else None
@@ -1985,6 +2022,28 @@ class RavencolonialPlugin:
             journal_timestamp=entry.get("timestamp"),
         )
 
+    def _journal_handle_died(self, entry: Dict[str, Any], *, state: Optional[Dict[str, Any]] = None) -> None:
+        if self.fc_handler.ship_cargo_tracker.is_main_ship(state):
+            self._publish_observed_ship_cargo(entry, state or {}, {})
+
+    def _journal_handle_session_boundary(self, entry: Dict[str, Any]) -> None:
+        self._invalidate_current_ship_sig()
+        self._ship_cargo_known = False
+        self._ship_cargo_from_contribution = False
+        if self.cargo:
+            self.cargo = {}
+            self.refresh_build_overlay()
+
+    def _journal_handle_flight_keepalive(
+        self, entry: Dict[str, Any], *, state: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self._queue_publish_current_ship(
+            state,
+            str(entry.get("event") or "Flight"),
+            journal_timestamp=entry.get("timestamp"),
+            only_if_stale=True,
+        )
+
     def _journal_handle_colonisation_construction_depot(self, entry: Dict[str, Any]) -> None:
         logger.debug("ColonisationConstructionDepot event received")
         if _stealth_construction_reporting():
@@ -1992,8 +2051,12 @@ class RavencolonialPlugin:
         else:
             self.handle_colonisation_construction_depot(entry)
 
-    def _journal_handle_colonisation_contribution(self, entry: Dict[str, Any]) -> None:
+    def _journal_handle_colonisation_contribution(
+        self, entry: Dict[str, Any], *, state: Optional[Dict[str, Any]] = None,
+    ) -> None:
         logger.debug("ColonisationContribution event received")
+        if entry.get("Contributions") and callable(getattr(self.fc_handler, "process_cargo_event", None)):
+            self._journal_handle_inventory_movement(entry, state or {})
         if _stealth_construction_reporting():
             logger.debug("Construction reporting stealth: not processing colonization contribution")
         else:
@@ -3161,18 +3224,39 @@ def _capi_fc_refresh_overlay_if_selected(plugin: RavencolonialPlugin, market_id:
 
 _JOURNAL_EVENT_HANDLERS: Dict[str, Callable[..., None]] = {
     **dict.fromkeys(
-        ("EjectCargo", "CollectCargo", "MiningRefined", "BuyDrones", "SellDrones"),
+        (
+            "EjectCargo",
+            "CollectCargo",
+            "MiningRefined",
+            "BuyDrones",
+            "SellDrones",
+            "SearchAndRescue",
+            "MissionCompleted",
+            "EngineerContribution",
+            "TechnologyBroker",
+        ),
         lambda plugin, entry, state=None, **_kw: plugin._journal_handle_ship_mutation(entry, state=state),
     ),
+    **dict.fromkeys(
+        ("FSDJump", "SupercruiseEntry", "SupercruiseExit"),
+        lambda plugin, entry, state=None, **_kw: plugin._journal_handle_flight_keepalive(entry, state=state),
+    ),
+    **dict.fromkeys(
+        ("LoadGame", "ShutDown", "ShipyardSwap", "ShipyardBuy"),
+        lambda plugin, entry, **_kw: plugin._journal_handle_session_boundary(entry),
+    ),
+    'Died': lambda plugin, entry, state=None, **_kw: plugin._journal_handle_died(entry, state=state),
     'CarrierJumpRequest': lambda plugin, entry, **_kw: plugin._journal_handle_carrier_jump_request(entry),
     'CarrierJumpCancelled': lambda plugin, entry, **_kw: plugin._journal_handle_carrier_jump_cancelled(entry),
     'CarrierLocation': lambda plugin, entry, **_kw: plugin._journal_handle_carrier_location(entry),
     'StartUp': lambda plugin, entry, station='', system='', state=None, **_kw: plugin._journal_handle_startup(
         entry, station=station, system=system, state=state
     ),
-    'Undocked': lambda plugin, entry, station='', **_kw: plugin._journal_handle_undocked(entry, station=station),
-    'Location': lambda plugin, entry, station='', system='', **_kw: plugin._journal_handle_location(
-        entry, station=station, system=system
+    'Undocked': lambda plugin, entry, station='', state=None, **_kw: plugin._journal_handle_undocked(
+        entry, station=station, state=state
+    ),
+    'Location': lambda plugin, entry, station='', system='', state=None, **_kw: plugin._journal_handle_location(
+        entry, station=station, system=system, state=state
     ),
     'CargoDepot': lambda plugin, entry, **_kw: plugin._journal_handle_cargo_depot(entry),
     'Market': lambda plugin, entry, **_kw: plugin._journal_handle_market(entry),
@@ -3187,7 +3271,11 @@ _JOURNAL_EVENT_HANDLERS: Dict[str, Callable[..., None]] = {
     'ColonisationConstructionDepot': (
         lambda plugin, entry, **_kw: plugin._journal_handle_colonisation_construction_depot(entry)
     ),
-    'ColonisationContribution': lambda plugin, entry, **_kw: plugin._journal_handle_colonisation_contribution(entry),
+    'ColonisationContribution': (
+        lambda plugin, entry, state=None, **_kw: plugin._journal_handle_colonisation_contribution(
+            entry, state=state
+        )
+    ),
 }
 
 
@@ -3236,7 +3324,7 @@ def journal_entry(
         event = entry.get('event')
         # Docked/Location handlers call this.set_current_system_address(entry.get('SystemAddress'))
         if event == 'Docked':
-            this._journal_handle_docked(entry, station=station)
+            this._journal_handle_docked(entry, station=station, state=state)
             this.update_create_button()
         elif event == 'CarrierStats' and this.fc_handler:
             this._journal_handle_carrier_stats(entry)
