@@ -14,7 +14,7 @@ Release titles and dates are aligned with [GitHub Releases](https://github.com/F
 
 ### Validation
 
-- 725 tests passed, 1 skipped. Flake8, Python compilation, and release packaging passed.
+- 727 tests passed, 1 skipped. Flake8, Python compilation, and release packaging passed.
 
 ## [1.8.7] - 2026-12-04
 

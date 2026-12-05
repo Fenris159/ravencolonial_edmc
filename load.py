@@ -974,6 +974,12 @@ class RavencolonialPlugin:
             return True
         return self._is_current_ship_sig_fresh_locked(sig, time.monotonic())
 
+    def _skip_queued_ship_upload(self, reason: str, cargo: Dict[str, int], from_contribution: bool) -> bool:
+        if self._ship_upload_hidden(from_contribution):
+            return True
+        # A cargo update queued just after boarding can send a newer hold.
+        return reason == "DockSRV" and self._ship_cargo_known and cargo != self.cargo
+
     def _queue_publish_current_ship(
         self,
         state: Optional[Dict[str, Any]],
@@ -1056,7 +1062,7 @@ class RavencolonialPlugin:
                 if current_generation != self._ship_publish_generation:
                     return
                 duplicate = self._is_current_ship_sig_fresh_locked(sig, time.monotonic())
-            if not duplicate and not self._ship_upload_hidden(from_contribution):
+            if not duplicate and not self._skip_queued_ship_upload(reason, cargo, from_contribution):
                 attempted = True
                 credentials = {} if api_key is None else {"api_key": api_key}
                 published = self.api_client.publish_current_ship(payload, **credentials)
@@ -1971,8 +1977,9 @@ class RavencolonialPlugin:
         if not tracker.is_main_ship(state):
             return
         if self._ship_cargo_known:
-            if entry.get("event") == "StartUp":
-                self._queue_publish_current_ship(state, "StartUp", journal_timestamp=entry.get("timestamp"))
+            event = entry.get("event")
+            if event in {"StartUp", "DockSRV"}:
+                self._queue_publish_current_ship(state, event, journal_timestamp=entry.get("timestamp"))
             return
         missed_changes, journal_empty = _startup_journal_cargo_evidence(entry, state)
         with self.fc_handler._cargo_state_lock:
@@ -2104,7 +2111,9 @@ class RavencolonialPlugin:
             self._publish_observed_ship_cargo(entry, state or {}, {})
 
     def _journal_handle_session_boundary(self, entry: Dict[str, Any]) -> None:
-        self._invalidate_current_ship_sig()
+        # Logout stops new uploads while the worker drains snapshots from the session that just ended.
+        if entry.get("event") != "ShutDown":
+            self._invalidate_current_ship_sig()
         self._ship_cargo_known = False
         self._ship_cargo_from_contribution = False
         if self.cargo:

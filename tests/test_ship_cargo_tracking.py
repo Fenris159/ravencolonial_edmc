@@ -1171,3 +1171,69 @@ def test_startup_reconciles_only_uncovered_cargo_changes(
     settle_commander_links(h.plugin)
     _drain(h.plugin)
     assert [item["cargo"] for item in h.published] == [{commodity: amount_remaining}]
+
+
+def test_shutdown_does_not_drop_final_queued_cargo_update(
+    edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A final empty Cargo update queued right before ShutDown must still be delivered."""
+    h = _make_ship_harness(edmc_plugin, monkeypatch)
+    h.load.journal_entry(
+        "Alpha",
+        False,
+        "Sol",
+        "",
+        {"event": "Cargo", "timestamp": "2026-12-05T00:00:01Z", "Vessel": "Ship", "Count": 300,
+         "Inventory": [{"Name": "steel", "Count": 300}]},
+        _ship_state({"steel": 300}, docked=False),
+    )
+    settle_commander_links(h.plugin)
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{"steel": 300}]
+
+    # Final Cargo(0) is still queued when ShutDown arrives.
+    h.load.journal_entry(
+        "Alpha",
+        False,
+        "Sol",
+        "",
+        {"event": "Cargo", "timestamp": "2026-12-05T00:00:10Z", "Vessel": "Ship", "Count": 0, "Inventory": []},
+        _ship_state({}, docked=False),
+    )
+    h.load.journal_entry(
+        "Alpha",
+        False,
+        "Sol",
+        "",
+        {"event": "ShutDown", "timestamp": "2026-12-05T00:00:11Z"},
+        _ship_state({}, docked=False),
+    )
+    _drain(h.plugin)
+
+    assert [item["cargo"] for item in h.published] == [{"steel": 300}, {}]
+
+
+def test_docking_srv_publishes_the_changed_ship_hold_before_flight(
+    edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Returning to the ship uploads the SRV transfer without waiting for another cargo event."""
+    h = _make_ship_harness(edmc_plugin, monkeypatch)
+    state = _ship_state({"steel": 60})
+    h.load.journal_entry("Alpha", False, "Sol", "", {
+        "event": "Cargo", "timestamp": "2026-12-05T00:00:01Z", "Vessel": "Ship", "Count": 60,
+        "Inventory": [{"Name": "steel", "Count": 60}],
+    }, state)
+    h.load.journal_entry("Alpha", False, "Sol", "",
+                         {"event": "LaunchSRV", "timestamp": "2026-12-05T00:00:02Z"}, state)
+    h.load.journal_entry("Alpha", False, "Sol", "", {
+        "event": "CargoTransfer", "timestamp": "2026-12-05T00:00:03Z",
+        "Transfers": [{"Type": "gold", "Count": 2, "Direction": "toship"}],
+    }, {**state, "IsSRV": True})
+    settle_commander_links(h.plugin)
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{"steel": 60}]
+
+    h.load.journal_entry("Alpha", False, "Sol", "",
+                         {"event": "DockSRV", "timestamp": "2026-12-05T00:00:04Z"}, state)
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{"steel": 60}, {"steel": 60, "gold": 2}]
