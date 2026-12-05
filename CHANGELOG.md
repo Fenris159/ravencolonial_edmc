@@ -8,13 +8,13 @@ Release titles and dates are aligned with [GitHub Releases](https://github.com/F
 
 ### Fixed
 
-- Sync known commander cargo when EDMC starts, preserve the hold when undocking, and refresh RavenColonial during flight.
+- Sync known commander cargo when EDMC starts or when you board after starting on foot. Preserve the hold when undocking and refresh RavenColonial during flight.
 - Update the hold after construction deliveries, rescue turn-ins, mission rewards, engineer and broker transactions, and ship destruction.
 - Refresh the current ship after saving API credentials or turning off ship cargo stealth.
 
 ### Validation
 
-- 717 tests passed, 1 skipped. Flake8, Python compilation, and release packaging passed.
+- 718 tests passed, 1 skipped. Flake8, Python compilation, and release packaging passed.
 
 ## [1.8.7] - 2026-12-04
 

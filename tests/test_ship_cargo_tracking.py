@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -166,10 +168,10 @@ def test_startup_empty_hold_honors_cargo_json_confirmation_only(
     assert h.published[0]["cargo"] == {}
 
 
-def test_startup_on_foot_does_not_publish_ship_cargo(
+def test_startup_on_foot_waits_until_boarding_to_publish_ship_cargo(
     edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Launching EDMC while on foot skips startup ship cargo publishing."""
+    """Cargo sync starts on boarding even when the hold has not changed."""
     h = _make_ship_harness(edmc_plugin, monkeypatch)
     h.load.journal_entry(
         "Alpha",
@@ -182,6 +184,14 @@ def test_startup_on_foot_does_not_publish_ship_cargo(
     settle_commander_links(h.plugin)
     _drain(h.plugin)
     assert h.published == []
+
+    h.load.journal_entry(
+        "Alpha", False, "Sol", "Orbis",
+        {"event": "Embark", "timestamp": "2026-12-05T00:00:10Z", "SRV": False, "Taxi": False, "Multicrew": False},
+        _ship_state({"steel": 200}, docked=True, station_type="Orbis", market_id=202),
+    )
+    _drain(h.plugin)
+    assert [item["cargo"] for item in h.published] == [{"steel": 200}]
 
 
 def test_undocked_preserves_ship_cargo_for_in_flight_mutations_without_cargo_file(
@@ -1006,3 +1016,52 @@ def test_in_flight_publish_under_old_api_key_does_not_suppress_new_key_refresh(
 
     assert keys_seen == ["old-key", "new-key"]
     assert [item["cargo"] for item in h.published] == [{"steel": 300}, {"steel": 300}]
+
+
+def test_startup_after_contribution_subtracts_missed_journal_delivery(
+    edmc_plugin: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Startup catch-up reconciles trailing ColonisationContribution lines that EDMC did not deduct."""
+    h = _make_ship_harness(edmc_plugin, monkeypatch)
+    monkeypatch.setattr(
+        h.load.config,
+        "get_str",
+        lambda key: (
+            str(tmp_path) if key == "journaldir"
+            else (h.cfg_key[0] if key == "ravencolonial_api_key" else "")
+        ),
+    )
+    journal_lines = [
+        {"timestamp": "2026-12-05T00:00:00Z", "event": "LoadGame", "Commander": "Alpha"},
+        {"timestamp": "2026-12-05T00:00:01Z", "event": "Cargo", "Vessel": "Ship", "Count": 100,
+         "Inventory": [{"Name": "steel", "Count": 100}]},
+        {"timestamp": "2026-12-05T00:00:02Z", "event": "ColonisationContribution", "MarketID": 505,
+         "Contributions": [{"Name": "$steel_name;", "Amount": 40}]},
+    ]
+    (tmp_path / "Journal.2026-12-05T000000.01.log").write_text(
+        "\n".join(json.dumps(row) for row in journal_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    # EDMC catch-up still reports 100 steel because monitor.py ignores ColonisationContribution.
+    h.load.journal_entry(
+        "Alpha",
+        False,
+        "Sol",
+        "",
+        {"event": "StartUp", "timestamp": "2026-12-05T00:00:03Z", "Docked": False},
+        _ship_state({"steel": 100}, docked=False),
+    )
+    settle_commander_links(h.plugin)
+    h.load.journal_entry(
+        "Alpha",
+        False,
+        "Sol",
+        "",
+        {"event": "EjectCargo", "timestamp": "2026-12-05T00:00:06Z", "Type": "steel", "Count": 10},
+        _ship_state({"steel": 90}, docked=False),
+    )
+    _drain(h.plugin)
+
+    assert h.plugin.cargo == {"steel": 50}
+    assert [item["cargo"] for item in h.published] == [{"steel": 60}, {"steel": 50}]

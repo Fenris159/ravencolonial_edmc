@@ -183,6 +183,17 @@ class CarrierShipCargoTracker:
         """Return the last known main-ship hold, preserving confirmed empty holds distinct from None."""
         return None if self._ship is None else dict(self._ship)
 
+    def seed_ship_cargo(
+        self, state: Mapping[str, Any], contributions: list[dict[str, Any]],
+    ) -> Optional[dict[str, int]]:
+        """Seed from EDMC's hold after accounting for deliveries since the last ship inventory."""
+        if not self.is_main_ship(state) or (cargo := _startup_ship_cargo(state)) is None:
+            return None
+        for contribution in contributions:
+            _add_signed(cargo, self._ship_changes(contribution))
+        self.reset(cargo)
+        return self.current_ship_cargo()
+
     def reset_dock(self, fallback: Optional[Mapping[str, Any]] = None) -> None:
         """Clear carrier reconciliation while retaining the last ship observation."""
         ship, stamp = self._ship, self._ship_time
@@ -255,14 +266,11 @@ class CarrierShipCargoTracker:
     def observe_journal(self, entry: Mapping[str, Any], state: Mapping[str, Any], market_id: Any) -> None:
         """Consume context changes only; process owns every movement exactly once."""
         event = entry.get('event')
-        if event in {'LoadGame', 'ShutDown', 'ShipyardSwap', 'ShipyardBuy'}:
+        if event in {'StartUp', 'LoadGame', 'ShutDown', 'ShipyardSwap', 'ShipyardBuy'}:
             self.reset()
             if event == 'LoadGame':
                 ship = str(entry.get('Ship') or '').lower()
                 self.in_main_ship = not any(kind in ship for kind in ('suit', 'buggy', 'fighter'))
-        elif event == 'StartUp':
-            cargo = _startup_ship_cargo(state) if self.is_main_ship(state) else None
-            self.reset(cargo)
         elif event == 'Died' and self.is_main_ship(state):
             self.reset({})
             self._ship_time = _event_time(entry.get('timestamp'))
