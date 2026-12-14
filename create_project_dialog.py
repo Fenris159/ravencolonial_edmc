@@ -8,6 +8,8 @@ when docked at a construction ship.
 import tkinter as tk
 from tkinter import ttk, messagebox
 import logging
+import time
+from threading import Thread
 import webbrowser
 from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
@@ -660,8 +662,11 @@ class CreateProjectDialog:
         button_frame = tk.Frame(main_frame, highlightthickness=0, borderwidth=0)
         button_frame.grid(row=row, column=0, columnspan=2, pady=10)
 
-        ttk.Button(button_frame, text=tr("Create"), command=self._on_create).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text=tr("Cancel"), command=self._on_cancel).pack(side=tk.LEFT, padx=5)
+        self.create_button = ttk.Button(button_frame, text=tr("Create"), command=self._on_create)
+        self.create_button.pack(side=tk.LEFT, padx=5)
+        self.cancel_button = ttk.Button(button_frame, text=tr("Cancel"), command=self._on_cancel)
+        self.cancel_button.pack(side=tk.LEFT, padx=5)
+        self.dialog.protocol("WM_DELETE_WINDOW", self._on_cancel)
 
         apply_theme_to_widget_subtree(self.dialog)
 
@@ -941,42 +946,66 @@ class CreateProjectDialog:
         depot_fields: Dict[str, Any],
     ) -> None:
         api = self.plugin.api_client
+        api_key = api.api_key
         selected = self.site_data_map.get(self.site_var.get()) if hasattr(self, "site_var") else None
-        try:
-            sites_url, primary, blocked = _project_preflight(
-                api.session, api.api_base, {}, api.api_key, project_data["systemAddress"],
-                project_data["marketId"], selected,
-            )
-        except HTTP_CLIENT_ERRORS as e:
-            messagebox.showerror(tr("Error"), str(e))
+        address, market_id = project_data["systemAddress"], project_data["marketId"]
+        commander = self.plugin.cmdr_name
+        self.create_button.configure(state=tk.DISABLED, text=tr("Creating…"))
+        self.cancel_button.configure(state=tk.DISABLED)
+
+        def run():
+            result = warning = blocked = None
+            try:
+                sites_url, primary, blocked = _project_preflight(
+                    api.session, api.api_base, {}, api_key, address, market_id, selected,
+                )
+                if not blocked:
+                    result = api.create_project(prepare_put_project_body(project_data, depot_fields))
+                    build_id = resolve_build_id(result)
+                    if build_id:
+                        warning = _primary_port_warning(
+                            api.session, sites_url, {}, api_key, primary, build_id,
+                            project_data.get("systemSiteId"), market_id,
+                        )
+            except HTTP_CLIENT_ERRORS as e:
+                blocked = {"phase": "error", "detail": str(e)}
+            self.plugin.schedule_after(0, lambda: self._finish_created_project(
+                result, blocked, warning, depot_fields, commander, address, market_id,
+            ))
+
+        Thread(target=run, daemon=True).start()
+
+    def _finish_created_project(self, result, blocked, warning, depot_fields, commander, address, market_id):
+        if not self.dialog.winfo_exists():
             return
-        if blocked and show_link_build_site_phase_dialog(blocked):
+        self.create_button.configure(state=tk.NORMAL, text=tr("Create"))
+        self.cancel_button.configure(state=tk.NORMAL)
+        if blocked:
+            show_link_build_site_phase_dialog(blocked)
             return
-        logger.info("User clicked Create - sending project to API")
-        result = self.plugin.create_project(prepare_put_project_body(project_data, depot_fields))
         if not result:
             error_msg = trf(
                 "Failed to create project error body",
-                api_base=api.api_base,
+                api_base=self.plugin.api_client.api_base,
                 log_path=edmc_log_path_hint(),
             ).replace("\\n", "\n")
             messagebox.showerror(tr("Error"), error_msg)
             return
-
         build_id = resolve_build_id(result)
         if not build_id:
             messagebox.showerror(tr("Error"), tr("Raven returned no build ID. Check the dock before retrying."))
             return
-        warning = _primary_port_warning(
-            api.session, sites_url, {}, api.api_key, primary, build_id,
-            project_data.get("systemSiteId"), project_data["marketId"],
-        )
         if warning:
             messagebox.showwarning(tr("Create Build Project"), warning)
-        self.plugin.current_build_id = build_id
-        self.plugin.update_create_button()
-        self.plugin.maybe_clear_phantom_commodities(build_id, result)
-        self.plugin.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=build_id)
+        if (commander, address, market_id) == (
+            self.plugin.cmdr_name, self.plugin.current_system_address, self.plugin.current_market_id,
+        ):
+            self.plugin.invalidate_project_location_cache()
+            self.plugin._project_location_cache = (address, market_id, result, time.monotonic())
+            self.plugin.current_build_id = build_id
+            self.plugin.update_create_button()
+            self.plugin.maybe_clear_phantom_commodities(build_id, result)
+            self.plugin.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=build_id)
         open_url(f"https://ravencolonial.com/#build={build_id}")
         self.result = result
         self.dialog.destroy()
@@ -1012,4 +1041,5 @@ class CreateProjectDialog:
 
     def _on_cancel(self) -> None:
         """Handle cancel button click."""
-        self.dialog.destroy()
+        if not self.cancel_button.instate(["disabled"]):
+            self.dialog.destroy()

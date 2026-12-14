@@ -155,7 +155,8 @@ def _primary_port_warning(session, url, headers, api_key, primary, build_id, sit
                 break
             if ids[0] == primary:
                 return None
-            if attempt == 2:
+            promoted = resolve_build_id(rows[0]) == build_id
+            if attempt == 2 or not promoted or ids[1] != primary:
                 break
             ids.remove(primary)
             response = session.put(
