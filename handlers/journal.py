@@ -62,6 +62,8 @@ class JournalEventHandler:
         project: Optional[Dict[str, Any]],
         depot_fields: Dict[str, Any],
         remaining_changed: bool,
+        *,
+        detached=False,
     ) -> None:
         """Queue a changed depot snapshot while suppressing duplicate payloads."""
         if not remaining_changed:
@@ -78,9 +80,17 @@ class JournalEventHandler:
             return
         logger.info("Patching project %s with depot state changes", build_id)
         origin_handler = getattr(self.plugin, "fc_handler", None)
-        self.plugin.queue_api_call(
-            self.plugin.patch_project_depot_state, build_id, payload, sig, origin_handler,
-        )
+
+        def patch():
+            # The journal PATCH and submission retry share this snapshot on the serial API queue.
+            if depot_fields.get("patched_build_id") == str(build_id):
+                return
+            if detached:
+                self.plugin.api_client.patch_project_update(build_id, payload)
+            elif self.plugin.patch_project_depot_state(build_id, payload, sig, origin_handler):
+                depot_fields["patched_build_id"] = str(build_id)
+
+        self.plugin.queue_api_call(patch)
 
     @staticmethod
     def _depot_project_drifted(project: Optional[Dict[str, Any]], remaining_need: Dict[str, int]) -> bool:
@@ -181,7 +191,7 @@ class JournalEventHandler:
 
         remaining_need = depot_fields["remaining_need"]
         project, build_id = self._resolve_depot_project()
-        self.plugin._record_pending_depot(entry, depot_fields, bool(build_id))
+        self.plugin._record_pending_depot(entry, depot_fields, handled=False)
         previous_need = self.plugin._depot_remaining_need_by_build_id.get(str(build_id))
         server_drifted = self._depot_project_drifted(project, remaining_need)
         remaining_changed = remaining_need != previous_need or server_drifted

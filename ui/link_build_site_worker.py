@@ -20,6 +20,7 @@ from ..i18n import tr, trf
 from ..plugin_config import PluginConfig
 from ..http_session import new_http_session
 from ..station_names import normalize_dock_station_name
+from .plan_site_combo import plan_site_cache_matches_system
 
 if TYPE_CHECKING:
     from .plugin_protocol import PluginProtocol
@@ -337,15 +338,17 @@ def apply_link_build_site_success(
 ) -> None:
     """Apply link build site success."""
     bid = res["build_id"]
-    if dock == (p.cmdr_name, p.current_system_address, p.current_market_id):
+    p.maybe_clear_phantom_commodities(bid, res.get("project"))
+    if dock[0] == p.cmdr_name and plan_site_cache_matches_system(p.plan_sites_system_key, dock[1]):
         p.plan_sites_rows = [
             r for r in p.plan_sites_rows
             if not (isinstance(r, dict) and str(r.get("id")) == str(res["site_id"]))
         ]
-        p.selected_plan_site_id = None
-        p.selected_plan_site_obj = None
+        if str(p.selected_plan_site_id) == str(res["site_id"]):
+            p.selected_plan_site_id = None
+            p.selected_plan_site_obj = None
+    if dock == (p.cmdr_name, p.current_system_address, p.current_market_id):
         p.current_build_id = bid
-        p.maybe_clear_phantom_commodities(bid, res.get("project"))
         p.invalidate_project_location_cache()
     if res.get("warning"):
         messagebox.showwarning(tr("Link Build Site"), res["warning"])

@@ -2417,11 +2417,7 @@ class RavencolonialPlugin:
             else:
                 self.completion_handler.mark_project_complete_async(build_id, market_id)
         elif latest["remaining_need"] != submitted["remaining_need"] or latest["maxNeed"] != submitted["maxNeed"]:
-            if current:
-                self.journal_handler._queue_depot_patch(build_id, None, latest, True)
-            else:
-                payload = self.build_depot_patch_payload(build_id, latest)
-                self.queue_api_call(self.api_client.patch_project_update, build_id, payload)
+            self.journal_handler._queue_depot_patch(build_id, None, latest, True, detached=not current)
         elif current:
             self.remember_depot_remaining_need(submitted["remaining_need"], build_id=build_id)
 

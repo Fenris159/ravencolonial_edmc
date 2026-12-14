@@ -982,6 +982,8 @@ class CreateProjectDialog:
     def _finish_created_project(self, result, blocked, warning, dock):
         build_id = resolve_build_id(result)
         self.plugin._finish_project_submission(dock, build_id)
+        if build_id:
+            self.plugin.maybe_clear_phantom_commodities(build_id, result)
         if not self.dialog.winfo_exists():
             return
         self.create_button.configure(state=tk.NORMAL, text=tr("Create"))
@@ -1009,7 +1011,6 @@ class CreateProjectDialog:
             self.plugin._project_location_cache = (dock[1], dock[2], result, time.monotonic())
             self.plugin.current_build_id = build_id
             self.plugin.update_create_button()
-            self.plugin.maybe_clear_phantom_commodities(build_id, result)
         open_url(f"https://ravencolonial.com/#build={build_id}")
         self.result = result
         self.dialog.destroy()
