@@ -50,8 +50,8 @@ class PluginProtocol(Protocol):
         """Clear placeholder commodities after linking a project."""
         ...
 
-    def queue_initial_project_supply_update(self, build_id: str, depot_fields: Dict[str, Any]) -> None:
-        """Queue the initial supply update for a project."""
+    def remember_depot_remaining_need(self, remaining: Dict[str, int], *, build_id: Optional[str] = None) -> None:
+        """Remember the initial remaining need for a project."""
         ...
 
     def invalidate_project_location_cache(self) -> None:

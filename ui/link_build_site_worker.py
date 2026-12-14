@@ -4,23 +4,22 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from tkinter import messagebox
 
 from ..api.client import (
     active_project_from_system_location_json,
     completed_project_hint_from_system_location_json,
-    plan_site_body_num,
     plan_site_put_body_fields,
     prepare_put_project_body,
+    resolve_build_id,
 )
 from ..exc_utils import HTTP_CLIENT_ERRORS
 from ..i18n import tr, trf
 from ..plugin_config import PluginConfig
 from ..http_session import new_http_session
 from ..station_names import normalize_dock_station_name
-from .overlay_site_rows import parse_sites_payload
 
 if TYPE_CHECKING:
     from .plugin_protocol import PluginProtocol
@@ -41,7 +40,6 @@ class LinkBuildSiteContext:
     system_address: int
     depot_fields: Dict[str, Any]
     system_bodies: Any
-    cached_body_fields: Optional[Dict[str, Any]]
 
 
 def validate_link_build_site_inputs(
@@ -81,15 +79,6 @@ def prepare_link_build_site_context(
 ) -> LinkBuildSiteContext:
     """Prepare link build site context."""
     system_bodies = p.get_system_bodies(int(sa_cache))
-    cached_body_fields = plan_site_put_body_fields(site_obj, system_bodies)
-    if cached_body_fields:
-        logger.info(
-            "Link Build Site body fields from plan row: bodyNum=%s bodyName=%r",
-            cached_body_fields.get("bodyNum"),
-            cached_body_fields.get("bodyName"),
-        )
-    elif plan_site_body_num(site_obj) is None:
-        logger.debug("Link Build Site: selected plan row has no bodyNum")
     return build_link_build_site_context(
         p,
         site_obj=site_obj,
@@ -97,7 +86,6 @@ def prepare_link_build_site_context(
         sa_cache=int(sa_cache),
         depot_fields=depot_fields,
         system_bodies=system_bodies,
-        cached_body_fields=cached_body_fields,
     )
 
 
@@ -109,7 +97,6 @@ def build_link_build_site_context(
     sa_cache: int,
     depot_fields: Dict[str, Any],
     system_bodies: Any,
-    cached_body_fields: Optional[Dict[str, Any]],
 ) -> LinkBuildSiteContext:
     """Build link build site context."""
     plan_name = str(site_obj.get("name") or "").strip()
@@ -129,7 +116,7 @@ def build_link_build_site_context(
         )
     return LinkBuildSiteContext(
         site_id=site_obj.get("id"),
-        site_obj=site_obj,
+        site_obj=dict(site_obj),
         build_name=build_name,
         build_type=str(site_obj.get("buildType") or "").strip(),
         arch_name=(p.cmdr_name or "").strip(),
@@ -137,23 +124,71 @@ def build_link_build_site_context(
         system_address=int(sa_cache),
         depot_fields=depot_fields,
         system_bodies=system_bodies,
-        cached_body_fields=cached_body_fields,
     )
 
 
-def _live_plan_site_check(
-    sites: List[Dict[str, Any]],
-    site_id: Any,
-) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Return (live_row, terminal_out). terminal_out is set when status is no longer plan."""
-    for row in sites:
-        if not isinstance(row, dict) or str(row.get("id")) != str(site_id):
-            continue
-        live_status = str(row.get("status") or "").strip().lower()
-        if live_status and live_status != "plan":
-            return row, {"phase": "site_not_plan", "detail": live_status}
-        return row, None
-    return None, None
+def _project_sites(session, url, headers):
+    response = session.get(url, headers=headers, timeout=15)
+    if not response.ok:
+        raise ValueError(trf("Could not verify system sites (HTTP {code}).", code=response.status_code))
+    rows = response.json()
+    if isinstance(rows, dict):
+        rows = rows.get("sites", rows.get("items"))
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(tr("Could not verify system sites."))
+    ids = [row["id"].strip() if isinstance(row.get("id"), str) else "" for row in rows]
+    if "" in ids or len(set(ids)) != len(ids):
+        raise ValueError(tr("Raven returned missing or duplicate site IDs."))
+    return rows, ids
+
+
+def _primary_port_warning(session, url, headers, api_key, primary, build_id, site_id, market_id):
+    if not primary:
+        return None
+    try:
+        for attempt in range(3):
+            rows, ids = _project_sites(session, url, headers)
+            if primary not in ids or not any(
+                resolve_build_id(row) == build_id or row.get("id") == site_id or
+                str(row.get("marketId")) == str(market_id) for row in rows
+            ):
+                break
+            if ids[0] == primary:
+                return None
+            if attempt == 2:
+                break
+            ids.remove(primary)
+            response = session.put(
+                url, headers={**headers, "rcc-key": api_key},
+                json={"update": [], "delete": [], "orderIDs": [primary, *ids]}, timeout=15,
+            )
+            if not response.ok:
+                break
+    except HTTP_CLIENT_ERRORS as e:
+        logger.warning("Primary port verification failed for %s: %s", build_id, e)
+    return trf("Project {bid} was created. Check the primary port order on Raven before continuing.", bid=build_id)
+
+
+def _project_preflight(session, base, headers, api_key, address, market_id, selected):
+    sites_url = f"{base}/api/v2/system/{address}/sites"
+    rows, ids = _project_sites(session, sites_url, headers)
+    if selected is not None:
+        site_id = str(selected.get("id") or "").strip()
+        if site_id not in ids:
+            raise ValueError(tr("Selected site is missing. Refresh plan sites and select it again."))
+        live = rows[ids.index(site_id)]
+        if str(live.get("status") or "").strip().lower() != "plan" or resolve_build_id(live):
+            raise ValueError(tr("Selected site is no longer available for linking. Refresh plan sites."))
+        if (any(live.get(k) != selected.get(k) for k in ("buildType", "name")) or
+                plan_site_put_body_fields(live) != plan_site_put_body_fields(selected)):
+            raise ValueError(tr("Selected site changed. Refresh plan sites and review it before linking."))
+    if ids and not (api_key or "").strip():
+        raise ValueError(tr("Save a Raven API key in settings to protect the existing primary port."))
+    primary = ids[0] if ids else None
+    url = f"{base}/api/system/{address}/{market_id}"
+    response = session.get(url, headers=headers, timeout=15)
+    blocked = _location_probe_result(response, q_url=url, status_code=response.status_code)
+    return sites_url, primary, blocked
 
 
 def _location_probe_result(
@@ -173,8 +208,10 @@ def _location_probe_result(
         data = (response.text or "").strip() or None
     if active_project_from_system_location_json(data) is not None:
         return {"phase": "exists"}
-    if status_code == 404 and completed_project_hint_from_system_location_json(data) is not None:
+    if completed_project_hint_from_system_location_json(data) is not None:
         return {"phase": "exists_complete"}
+    if status_code != 404 and "no active project" not in str(data).lower():
+        return {"phase": "error", "detail": tr("Could not verify that this dock is free. Refresh and try again.")}
     return None
 
 
@@ -205,15 +242,18 @@ def _put_link_project(
         body = rp.json()
     except ValueError:
         body = {}
+    build_id = resolve_build_id(body)
+    if not build_id:
+        return {"phase": "error", "detail": tr("Raven returned no build ID. Check the dock before retrying.")}
     return {
         "phase": "ok",
         "site_id": ctx.site_id,
-        "build_id": body.get("buildId") if isinstance(body, dict) else None,
-        "project": body if isinstance(body, dict) else None,
+        "build_id": build_id,
+        "project": body,
     }
 
 
-def run_link_build_site_worker(ctx: LinkBuildSiteContext) -> Dict[str, Any]:
+def run_link_build_site_worker(ctx: LinkBuildSiteContext, api_key) -> Dict[str, Any]:
     """HTTP PUT link payload (runs off the main thread)."""
     out: Dict[str, Any] = {"phase": "error", "detail": ""}
     base = PluginConfig.get_api_base().rstrip("/")
@@ -221,47 +261,23 @@ def run_link_build_site_worker(ctx: LinkBuildSiteContext) -> Dict[str, Any]:
     headers = {"User-Agent": ua, "Accept": "application/json", "Content-Type": "application/json"}
     session = new_http_session(timeout=15)
     try:
-        sites_url = f"{base}/api/v2/system/{ctx.system_address}/sites"
-        rs = session.get(
-            sites_url,
-            headers={"User-Agent": ua, "Accept": "application/json"},
-            timeout=15,
+        sites_url, primary, blocked = _project_preflight(
+            session, base, headers, api_key, ctx.system_address, ctx.market_id, ctx.site_obj,
         )
-        live_site_row: Optional[Dict[str, Any]] = None
-        if rs.ok:
-            try:
-                sites_data = rs.json()
-            except ValueError:
-                sites_data = []
-            live_site_row, terminal = _live_plan_site_check(
-                parse_sites_payload(sites_data),
-                ctx.site_id,
-            )
-            if terminal is not None:
-                return terminal
-
-        site_row_for_body = live_site_row if isinstance(live_site_row, dict) else ctx.site_obj
-        body_fields = (
-            plan_site_put_body_fields(site_row_for_body, ctx.system_bodies) or
-            ctx.cached_body_fields
-        )
-
-        q_url = f"{base}/api/system/{ctx.system_address}/{ctx.market_id}"
-        rg = session.get(
-            q_url,
-            headers={"User-Agent": ua, "Accept": "application/json"},
-            timeout=15,
-        )
-        blocked = _location_probe_result(rg, q_url=q_url, status_code=rg.status_code)
         if blocked is not None:
             return blocked
-        return _put_link_project(
+        result = _put_link_project(
             session,
             base=base,
             ctx=ctx,
-            body_fields=body_fields,
+            body_fields=plan_site_put_body_fields(ctx.site_obj, ctx.system_bodies),
             headers=headers,
         )
+        if result["phase"] == "ok":
+            result["warning"] = _primary_port_warning(
+                session, sites_url, headers, api_key, primary, result["build_id"], ctx.site_id, ctx.market_id,
+            )
+        return result
     except HTTP_CLIENT_ERRORS as e:
         out["phase"] = "error"
         out["detail"] = str(e)
@@ -270,6 +286,10 @@ def run_link_build_site_worker(ctx: LinkBuildSiteContext) -> Dict[str, Any]:
 
 def depot_fields_error_message(p: "PluginProtocol") -> Optional[str]:
     """Return user-facing error when depot fields are missing, else None."""
+    if p.construction_depot_data and p.construction_depot_data.get("ConstructionComplete"):
+        return tr("This construction project is already complete.")
+    if p.construction_depot_data and p.construction_depot_data.get("ConstructionFailed"):
+        return tr("This construction project has failed.")
     if not p.construction_depot_data:
         return tr(
             "No ColonisationConstructionDepot data yet. Wait a few seconds after docking, then try again; "
@@ -296,15 +316,6 @@ def show_link_build_site_phase_dialog(res: Dict[str, Any]) -> bool:
             tr("A completed project record already exists at this station — link cancelled."),
         )
         return True
-    if phase == "site_not_plan":
-        messagebox.showinfo(
-            tr("Link Build Site"),
-            trf(
-                "Selected site is no longer in plan status ({status}) — link cancelled.",
-                status=res.get("detail") or "?",
-            ),
-        )
-        return True
     if phase == "put_failed":
         detail = (res.get("detail") or "").strip()
         msg = tr("Server rejected create — see EDMC log.")
@@ -312,7 +323,7 @@ def show_link_build_site_phase_dialog(res: Dict[str, Any]) -> bool:
             msg = f"{msg}\n{detail[:400]}"
         messagebox.showerror(tr("Link Build Site"), msg)
         return True
-    if phase == "error":
+    if phase != "ok" or not res.get("build_id"):
         messagebox.showerror(tr("Link Build Site"), res.get("detail") or tr("Unknown error"))
         return True
     return False
@@ -337,9 +348,9 @@ def apply_link_build_site_success(
     if bid:
         p.current_build_id = bid
         p.maybe_clear_phantom_commodities(bid, res.get("project"))
-        p.queue_initial_project_supply_update(bid, depot_fields)
+        p.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=bid)
     p.invalidate_project_location_cache()
-    messagebox.showinfo(
-        tr("Link Build Site"),
-        trf("Linked plan site. buildId={bid}", bid=bid or "?"),
-    )
+    if res.get("warning"):
+        messagebox.showwarning(tr("Link Build Site"), res["warning"])
+    else:
+        messagebox.showinfo(tr("Link Build Site"), trf("Linked plan site. buildId={bid}", bid=bid))

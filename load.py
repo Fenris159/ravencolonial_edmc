@@ -2101,6 +2101,11 @@ class RavencolonialPlugin:
             return False
 
         best = max(candidates, key=lambda c: (c[0], -c[1], c[2]))
+        cached = self.construction_depot_data
+        if cached and self._depot_matches_current_location(cached):
+            cached_time = _journal_parse_timestamp(cached)
+            if cached_time and cached_time > best[0]:
+                return False
         entry = best[3]
         self.construction_depot_data = entry
 
@@ -2134,7 +2139,7 @@ class RavencolonialPlugin:
             provided = resource.get("ProvidedAmount", 0)
             still_needed = max(0, required - provided)
             if commodity_name and required > 0:
-                needed[commodity_name] = still_needed
+                needed[commodity_name] = needed.get(commodity_name, 0) + still_needed
         return needed
 
     def build_depot_project_fields(self, *, refresh: bool = True) -> Optional[Dict[str, Any]]:
@@ -2154,37 +2159,21 @@ class RavencolonialPlugin:
         if not entry or not self._depot_matches_current_location(entry):
             return None
 
-        commodities: Dict[str, int] = {}
-        supply_commodities: Dict[str, int] = {}
-        max_need = 0
-        resources = entry.get("ResourcesRequired", [])
-        if not resources:
-            logger.warning("ColonisationConstructionDepot snapshot has no ResourcesRequired list")
-
-        for resource in resources:
-            commodity_name = normalize_commodity_key(resource.get("Name", ""))
-            required_amount = resource.get("RequiredAmount", 0)
-            provided_amount = resource.get("ProvidedAmount", 0)
-
-            if commodity_name and required_amount > 0:
-                commodities[commodity_name] = commodities.get(commodity_name, 0) + required_amount
-                max_need += required_amount
-
-                remaining_need = max(0, required_amount - provided_amount)
-                if remaining_need > 0:
-                    supply_commodities[commodity_name] = (
-                        supply_commodities.get(commodity_name, 0) + remaining_need
-                    )
-
-        if not commodities:
+        if entry.get("ConstructionComplete") or entry.get("ConstructionFailed"):
             return None
 
+        remaining = self.depot_remaining_need_map(entry)
+        if not remaining:
+            return None
+        max_need = sum(
+            row["RequiredAmount"] for row in entry["ResourcesRequired"]
+            if row.get("RequiredAmount", 0) > 0 and normalize_commodity_key(row.get("Name", ""))
+        )
         return {
-            "commodities": commodities,
+            "commodities": remaining,
             "maxNeed": max_need,
             "colonisationConstructionDepot": entry,
-            "supply_commodities": supply_commodities,
-            "remaining_need": self.depot_remaining_need_map(entry),
+            "remaining_need": remaining,
         }
 
     def build_depot_patch_payload(self, build_id: str, depot_fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -2242,43 +2231,6 @@ class RavencolonialPlugin:
             build_id,
             {"buildId": build_id, "commodities": zero_map},
         )
-
-    def queue_initial_project_supply_update(
-        self, build_id: str, depot_fields: Dict[str, Any]
-    ) -> None:
-        """
-        Queue a depot PATCH after create/link when PUT did not already reflect live remaining need.
-
-        On a fresh dock, PUT includes the same depot snapshot — skip the redundant PATCH.
-        """
-        if not build_id:
-            return
-
-        entry = depot_fields.get("colonisationConstructionDepot") or {}
-        remaining = depot_fields.get("remaining_need") or self.depot_remaining_need_map(entry)
-        put_commodities = depot_fields.get("commodities") or {}
-        supply_commodities = depot_fields.get("supply_commodities") or {}
-
-        if supply_commodities and supply_commodities == put_commodities:
-            logger.info(
-                "Project %s: skipping redundant depot PATCH — PUT already sent the depot snapshot",
-                build_id,
-            )
-            self.remember_depot_remaining_need(remaining, build_id=build_id)
-            return
-
-        if supply_commodities:
-            payload = self.build_depot_patch_payload(build_id, depot_fields)
-            logger.info("Patching depot state for project %s after create/link", build_id)
-            logger.debug("Depot PATCH commodities: %s", payload.get("commodities"))
-            origin_handler = getattr(self, "fc_handler", None)
-            self.queue_api_call(self.patch_project_depot_state, build_id, payload, None, origin_handler)
-        elif put_commodities:
-            logger.info(
-                "Project %s has no remaining supply needs — all commodities satisfied",
-                build_id,
-            )
-            self.remember_depot_remaining_need(remaining, build_id=build_id)
 
 
 def update_check_thread():

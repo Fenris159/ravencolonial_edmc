@@ -15,10 +15,14 @@ if TYPE_CHECKING:
     from .load import RavencolonialPlugin
 
 from .api.client import prepare_put_project_body, resolve_build_id
+from .exc_utils import HTTP_CLIENT_ERRORS
 from .i18n import tr, trf
 from .orbital_allowlist import normalize_build_type
 from .plugin_config.settings import edmc_log_path_hint
 from .ui.edmc_theme import apply_theme_to_widget_subtree
+from .ui.link_build_site_worker import (
+    _primary_port_warning, _project_preflight, depot_fields_error_message, show_link_build_site_phase_dialog,
+)
 
 # Get logger
 logger = logging.getLogger(__name__)
@@ -401,7 +405,9 @@ class CreateProjectDialog:
 
             # Filter out completed and build sites
             original_count = len(self.system_sites)
-            self.system_sites = [site for site in self.system_sites if site.get('status') not in ('complete', 'build')]
+            self.system_sites = [
+                site for site in self.system_sites if str(site.get('status')).strip().lower() == 'plan'
+            ]
             filtered_count = original_count - len(self.system_sites)
             if filtered_count > 0:
                 logger.debug(f"Filtered out {filtered_count} completed/build sites")
@@ -906,22 +912,7 @@ class CreateProjectDialog:
         depot_fields = self.plugin.build_depot_project_fields(refresh=True)
         if depot_fields:
             return depot_fields
-        if not self.plugin.construction_depot_data:
-            messagebox.showerror(
-                tr("Error"),
-                tr(
-                    "No ColonisationConstructionDepot data yet. Wait a few seconds after docking, then try again; "
-                    "if this persists, undock and dock again at the construction site so the journal can update."
-                ),
-            )
-        else:
-            messagebox.showerror(
-                tr("Error"),
-                tr(
-                    "Could not read any required commodities from the depot snapshot. "
-                    "Wait for the next depot update, or undock and dock again at the construction site, then retry."
-                ),
-            )
+        messagebox.showerror(tr("Error"), depot_fields_error_message(self.plugin))
         return None
 
     def _build_base_project_data(self, build_type_api: str, arch_name: str) -> Dict[str, Any]:
@@ -949,25 +940,44 @@ class CreateProjectDialog:
         project_data: Dict[str, Any],
         depot_fields: Dict[str, Any],
     ) -> None:
+        api = self.plugin.api_client
+        selected = self.site_data_map.get(self.site_var.get()) if hasattr(self, "site_var") else None
+        try:
+            sites_url, primary, blocked = _project_preflight(
+                api.session, api.api_base, {}, api.api_key, project_data["systemAddress"],
+                project_data["marketId"], selected,
+            )
+        except HTTP_CLIENT_ERRORS as e:
+            messagebox.showerror(tr("Error"), str(e))
+            return
+        if blocked and show_link_build_site_phase_dialog(blocked):
+            return
         logger.info("User clicked Create - sending project to API")
         result = self.plugin.create_project(prepare_put_project_body(project_data, depot_fields))
         if not result:
             error_msg = trf(
                 "Failed to create project error body",
-                api_base=self.plugin.api_base,
+                api_base=api.api_base,
                 log_path=edmc_log_path_hint(),
             ).replace("\\n", "\n")
             messagebox.showerror(tr("Error"), error_msg)
             return
 
-        build_id = resolve_build_id(result) or result.get("buildId")
-        if build_id:
-            self.plugin.current_build_id = str(build_id).strip()
+        build_id = resolve_build_id(result)
+        if not build_id:
+            messagebox.showerror(tr("Error"), tr("Raven returned no build ID. Check the dock before retrying."))
+            return
+        warning = _primary_port_warning(
+            api.session, sites_url, {}, api.api_key, primary, build_id,
+            project_data.get("systemSiteId"), project_data["marketId"],
+        )
+        if warning:
+            messagebox.showwarning(tr("Create Build Project"), warning)
+        self.plugin.current_build_id = build_id
         self.plugin.update_create_button()
-        if build_id:
-            self.plugin.maybe_clear_phantom_commodities(build_id, result)
-            self.plugin.queue_initial_project_supply_update(build_id, depot_fields)
-            open_url(f"https://ravencolonial.com/#build={build_id}")
+        self.plugin.maybe_clear_phantom_commodities(build_id, result)
+        self.plugin.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=build_id)
+        open_url(f"https://ravencolonial.com/#build={build_id}")
         self.result = result
         self.dialog.destroy()
 
