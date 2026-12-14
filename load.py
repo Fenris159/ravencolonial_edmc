@@ -2246,12 +2246,17 @@ class RavencolonialPlugin:
         submitted = depot_fields["colonisationConstructionDepot"]
         if submitted.get("MarketID") != self.current_market_id or not self._depot_matches_current_location(submitted):
             return
-        latest = self.build_depot_project_fields(refresh=False)
-        if latest and (latest["remaining_need"] != depot_fields["remaining_need"] or
-                       latest["maxNeed"] != depot_fields["maxNeed"]):
-            sent_time = _journal_parse_timestamp(submitted)
-            latest_time = _journal_parse_timestamp(latest["colonisationConstructionDepot"])
-            if not sent_time or not latest_time or latest_time >= sent_time:
+        entry = self.construction_depot_data or {}
+        sent_time = _journal_parse_timestamp(submitted)
+        latest_time = _journal_parse_timestamp(entry)
+        is_current = not sent_time or not latest_time or latest_time >= sent_time
+        if is_current and self._depot_matches_current_location(entry):
+            if entry.get("ConstructionComplete"):
+                self.completion_handler.handle_construction_complete(entry, created_build_id=build_id)
+                return
+            latest = self.build_depot_project_fields(refresh=False)
+            if latest and (latest["remaining_need"] != depot_fields["remaining_need"] or
+                           latest["maxNeed"] != depot_fields["maxNeed"]):
                 self.journal_handler._queue_depot_patch(build_id, None, latest, True)
                 return
         self.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=build_id)
