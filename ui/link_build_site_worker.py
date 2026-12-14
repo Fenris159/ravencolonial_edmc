@@ -333,24 +333,20 @@ def show_link_build_site_phase_dialog(res: Dict[str, Any]) -> bool:
 def apply_link_build_site_success(
     p: "PluginProtocol",
     res: Dict[str, Any],
-    depot_fields: Dict[str, Any],
+    dock,
 ) -> None:
     """Apply link build site success."""
-    sid_mark = res.get("site_id")
-    if sid_mark:
+    bid = res["build_id"]
+    if dock == (p.cmdr_name, p.current_system_address, p.current_market_id):
         p.plan_sites_rows = [
-            r
-            for r in p.plan_sites_rows
-            if not (isinstance(r, dict) and str(r.get("id")) == str(sid_mark))
+            r for r in p.plan_sites_rows
+            if not (isinstance(r, dict) and str(r.get("id")) == str(res["site_id"]))
         ]
-    p.selected_plan_site_id = None
-    p.selected_plan_site_obj = None
-    bid = res.get("build_id")
-    if bid:
+        p.selected_plan_site_id = None
+        p.selected_plan_site_obj = None
         p.current_build_id = bid
         p.maybe_clear_phantom_commodities(bid, res.get("project"))
-        p.queue_initial_project_supply_update(bid, depot_fields)
-    p.invalidate_project_location_cache()
+        p.invalidate_project_location_cache()
     if res.get("warning"):
         messagebox.showwarning(tr("Link Build Site"), res["warning"])
     else:

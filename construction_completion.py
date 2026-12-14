@@ -77,6 +77,10 @@ class ConstructionCompletionHandler:
         )
         logger.debug(f"Project fetch result: {project}")
 
+        if not created_build_id:
+            self.api_client._record_pending_depot(
+                entry, {"colonisationConstructionDepot": entry}, bool(project and project.get("buildId")),
+            )
         if not project or not project.get('buildId'):
             logger.warning(f"Construction complete but no project found - project data: {project}")
             logger.debug("CONSTRUCTION COMPLETION HANDLER - END (no project)")

@@ -610,6 +610,7 @@ class RavencolonialPlugin:
         self._ship_publish_generation = 0
         self._ship_publish_lock = Lock()
         self._pending_ship_publications = 0
+        self._pending_projects = {}
         self.construction_depot_data: Optional[Dict[str, Any]] = None  # Full ColonisationConstructionDepot event
         self.last_depot_remaining_need: Dict[str, int] = {}  # Full remaining-need map for depot PATCH diffing
         self._depot_remaining_need_by_build_id: Dict[str, Dict[str, int]] = {}
@@ -2381,34 +2382,59 @@ class RavencolonialPlugin:
             {"buildId": build_id, "commodities": zero_map},
         )
 
-    def queue_initial_project_supply_update(
-        self, build_id: str, depot_fields: Dict[str, Any]
-    ) -> None:
-        """
-        Queue a depot PATCH after create/link when PUT did not already reflect live remaining need.
+    def _begin_project_submission(self, depot_fields):
+        dock = (self.cmdr_name, self.current_system_address, self.current_market_id)
+        if dock in self._pending_projects:
+            return None
+        self._pending_projects[dock] = {
+            "submitted": depot_fields, "latest": depot_fields, "contributions": [],
+            "timestamp": _journal_parse_timestamp(depot_fields["colonisationConstructionDepot"]),
+        }
+        return dock
 
-        On a fresh dock, PUT includes the same depot snapshot — skip the redundant PATCH.
-        """
-        if not build_id:
-            return
+    def _pending_project_for(self, entry):
+        if not self._depot_matches_current_location(entry):
+            return None
+        return self._pending_projects.get((self.cmdr_name, self.current_system_address, self.current_market_id))
 
-        submitted = depot_fields["colonisationConstructionDepot"]
-        if submitted.get("MarketID") != self.current_market_id or not self._depot_matches_current_location(submitted):
+    def _finish_project_submission(self, dock, build_id):
+        pending = self._pending_projects.pop(dock, None)
+        if not pending or not build_id or _stealth_construction_reporting():
             return
-        entry = self.construction_depot_data or {}
-        sent_time = _journal_parse_timestamp(submitted)
-        latest_time = _journal_parse_timestamp(entry)
-        is_current = not sent_time or not latest_time or latest_time >= sent_time
-        if is_current and self._depot_matches_current_location(entry):
-            if entry.get("ConstructionComplete"):
+        commander, _, market_id = dock
+        current = dock == (self.cmdr_name, self.current_system_address, self.current_market_id)
+        for cargo in pending["contributions"]:
+            self.queue_api_call(self.api_client.contribute_cargo, build_id, commander, cargo)
+
+        submitted = pending["submitted"]
+        latest = pending["latest"]
+        if latest is None:
+            return
+        entry = latest["colonisationConstructionDepot"]
+        if entry.get("ConstructionComplete"):
+            if current:
                 self.completion_handler.handle_construction_complete(entry, created_build_id=build_id)
-                return
-            latest = self.build_depot_project_fields(refresh=False)
-            if latest and (latest["remaining_need"] != depot_fields["remaining_need"] or
-                           latest["maxNeed"] != depot_fields["maxNeed"]):
+            else:
+                self.completion_handler.mark_project_complete_async(build_id, market_id)
+        elif latest["remaining_need"] != submitted["remaining_need"] or latest["maxNeed"] != submitted["maxNeed"]:
+            if current:
                 self.journal_handler._queue_depot_patch(build_id, None, latest, True)
-                return
-        self.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=build_id)
+            else:
+                payload = self.build_depot_patch_payload(build_id, latest)
+                self.queue_api_call(self.api_client.patch_project_update, build_id, payload)
+        elif current:
+            self.remember_depot_remaining_need(submitted["remaining_need"], build_id=build_id)
+
+    def _record_pending_depot(self, entry, fields, handled):
+        pending = self._pending_project_for(entry)
+        if pending is None:
+            return
+        previous = pending["timestamp"]
+        timestamp = _journal_parse_timestamp(entry)
+        if previous and timestamp and timestamp < previous:
+            return
+        pending["timestamp"] = timestamp
+        pending["latest"] = None if handled else fields
 
 
 def update_check_thread():

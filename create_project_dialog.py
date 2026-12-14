@@ -949,7 +949,10 @@ class CreateProjectDialog:
         api_key = api.api_key
         selected = self.site_data_map.get(self.site_var.get()) if hasattr(self, "site_var") else None
         address, market_id = project_data["systemAddress"], project_data["marketId"]
-        commander = self.plugin.cmdr_name
+        dock = self.plugin._begin_project_submission(depot_fields)
+        if dock is None:
+            messagebox.showinfo(tr("Create Build Project"), tr("A project request is already in progress here."))
+            return
         self.create_button.configure(state=tk.DISABLED, text=tr("Creating…"))
         self.cancel_button.configure(state=tk.DISABLED)
 
@@ -969,13 +972,16 @@ class CreateProjectDialog:
                         )
             except HTTP_CLIENT_ERRORS as e:
                 blocked = {"phase": "error", "detail": str(e)}
-            self.plugin.schedule_after(0, lambda: self._finish_created_project(
-                result, blocked, warning, depot_fields, commander, address, market_id,
-            ))
+            if self.plugin.schedule_after(0, lambda: self._finish_created_project(
+                result, blocked, warning, dock,
+            )) is None:
+                self.plugin._pending_projects.pop(dock, None)
 
         Thread(target=run, daemon=True).start()
 
-    def _finish_created_project(self, result, blocked, warning, depot_fields, commander, address, market_id):
+    def _finish_created_project(self, result, blocked, warning, dock):
+        build_id = resolve_build_id(result)
+        self.plugin._finish_project_submission(dock, build_id)
         if not self.dialog.winfo_exists():
             return
         self.create_button.configure(state=tk.NORMAL, text=tr("Create"))
@@ -991,21 +997,19 @@ class CreateProjectDialog:
             ).replace("\\n", "\n")
             messagebox.showerror(tr("Error"), error_msg)
             return
-        build_id = resolve_build_id(result)
         if not build_id:
             messagebox.showerror(tr("Error"), tr("Raven returned no build ID. Check the dock before retrying."))
             return
         if warning:
             messagebox.showwarning(tr("Create Build Project"), warning)
-        if (commander, address, market_id) == (
+        if dock == (
             self.plugin.cmdr_name, self.plugin.current_system_address, self.plugin.current_market_id,
         ):
             self.plugin.invalidate_project_location_cache()
-            self.plugin._project_location_cache = (address, market_id, result, time.monotonic())
+            self.plugin._project_location_cache = (dock[1], dock[2], result, time.monotonic())
             self.plugin.current_build_id = build_id
             self.plugin.update_create_button()
             self.plugin.maybe_clear_phantom_commodities(build_id, result)
-            self.plugin.queue_initial_project_supply_update(build_id, depot_fields)
         open_url(f"https://ravencolonial.com/#build={build_id}")
         self.result = result
         self.dialog.destroy()
