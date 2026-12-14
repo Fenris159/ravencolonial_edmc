@@ -8,6 +8,8 @@ when docked at a construction ship.
 import tkinter as tk
 from tkinter import ttk, messagebox
 import logging
+import time
+from threading import Thread
 import webbrowser
 from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
@@ -15,10 +17,14 @@ if TYPE_CHECKING:
     from .load import RavencolonialPlugin
 
 from .api.client import prepare_put_project_body, resolve_build_id
+from .exc_utils import HTTP_CLIENT_ERRORS
 from .i18n import tr, trf
 from .orbital_allowlist import normalize_build_type
 from .plugin_config.settings import edmc_log_path_hint
 from .ui.edmc_theme import apply_theme_to_widget_subtree
+from .ui.link_build_site_worker import (
+    _primary_port_warning, _project_preflight, depot_fields_error_message, show_link_build_site_phase_dialog,
+)
 
 # Get logger
 logger = logging.getLogger(__name__)
@@ -401,7 +407,9 @@ class CreateProjectDialog:
 
             # Filter out completed and build sites
             original_count = len(self.system_sites)
-            self.system_sites = [site for site in self.system_sites if site.get('status') not in ('complete', 'build')]
+            self.system_sites = [
+                site for site in self.system_sites if str(site.get('status')).strip().lower() == 'plan'
+            ]
             filtered_count = original_count - len(self.system_sites)
             if filtered_count > 0:
                 logger.debug(f"Filtered out {filtered_count} completed/build sites")
@@ -654,8 +662,11 @@ class CreateProjectDialog:
         button_frame = tk.Frame(main_frame, highlightthickness=0, borderwidth=0)
         button_frame.grid(row=row, column=0, columnspan=2, pady=10)
 
-        ttk.Button(button_frame, text=tr("Create"), command=self._on_create).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text=tr("Cancel"), command=self._on_cancel).pack(side=tk.LEFT, padx=5)
+        self.create_button = ttk.Button(button_frame, text=tr("Create"), command=self._on_create)
+        self.create_button.pack(side=tk.LEFT, padx=5)
+        self.cancel_button = ttk.Button(button_frame, text=tr("Cancel"), command=self._on_cancel)
+        self.cancel_button.pack(side=tk.LEFT, padx=5)
+        self.dialog.protocol("WM_DELETE_WINDOW", self._on_cancel)
 
         apply_theme_to_widget_subtree(self.dialog)
 
@@ -906,22 +917,7 @@ class CreateProjectDialog:
         depot_fields = self.plugin.build_depot_project_fields(refresh=True)
         if depot_fields:
             return depot_fields
-        if not self.plugin.construction_depot_data:
-            messagebox.showerror(
-                tr("Error"),
-                tr(
-                    "No ColonisationConstructionDepot data yet. Wait a few seconds after docking, then try again; "
-                    "if this persists, undock and dock again at the construction site so the journal can update."
-                ),
-            )
-        else:
-            messagebox.showerror(
-                tr("Error"),
-                tr(
-                    "Could not read any required commodities from the depot snapshot. "
-                    "Wait for the next depot update, or undock and dock again at the construction site, then retry."
-                ),
-            )
+        messagebox.showerror(tr("Error"), depot_fields_error_message(self.plugin))
         return None
 
     def _build_base_project_data(self, build_type_api: str, arch_name: str) -> Dict[str, Any]:
@@ -949,25 +945,68 @@ class CreateProjectDialog:
         project_data: Dict[str, Any],
         depot_fields: Dict[str, Any],
     ) -> None:
-        logger.info("User clicked Create - sending project to API")
-        result = self.plugin.create_project(prepare_put_project_body(project_data, depot_fields))
+        api = self.plugin.api_client
+        api_key = api.api_key
+        selected = self.site_data_map.get(self.site_var.get()) if hasattr(self, "site_var") else None
+        address, market_id = project_data["systemAddress"], project_data["marketId"]
+        commander = self.plugin.cmdr_name
+        self.create_button.configure(state=tk.DISABLED, text=tr("Creating…"))
+        self.cancel_button.configure(state=tk.DISABLED)
+
+        def run():
+            result = warning = blocked = None
+            try:
+                sites_url, primary, blocked = _project_preflight(
+                    api.session, api.api_base, {}, api_key, address, market_id, selected,
+                )
+                if not blocked:
+                    result = api.create_project(prepare_put_project_body(project_data, depot_fields))
+                    build_id = resolve_build_id(result)
+                    if build_id:
+                        warning = _primary_port_warning(
+                            api.session, sites_url, {}, api_key, primary, build_id,
+                            project_data.get("systemSiteId"), market_id,
+                        )
+            except HTTP_CLIENT_ERRORS as e:
+                blocked = {"phase": "error", "detail": str(e)}
+            self.plugin.schedule_after(0, lambda: self._finish_created_project(
+                result, blocked, warning, depot_fields, commander, address, market_id,
+            ))
+
+        Thread(target=run, daemon=True).start()
+
+    def _finish_created_project(self, result, blocked, warning, depot_fields, commander, address, market_id):
+        if not self.dialog.winfo_exists():
+            return
+        self.create_button.configure(state=tk.NORMAL, text=tr("Create"))
+        self.cancel_button.configure(state=tk.NORMAL)
+        if blocked:
+            show_link_build_site_phase_dialog(blocked)
+            return
         if not result:
             error_msg = trf(
                 "Failed to create project error body",
-                api_base=self.plugin.api_base,
+                api_base=self.plugin.api_client.api_base,
                 log_path=edmc_log_path_hint(),
             ).replace("\\n", "\n")
             messagebox.showerror(tr("Error"), error_msg)
             return
-
-        build_id = resolve_build_id(result) or result.get("buildId")
-        if build_id:
-            self.plugin.current_build_id = str(build_id).strip()
-        self.plugin.update_create_button()
-        if build_id:
+        build_id = resolve_build_id(result)
+        if not build_id:
+            messagebox.showerror(tr("Error"), tr("Raven returned no build ID. Check the dock before retrying."))
+            return
+        if warning:
+            messagebox.showwarning(tr("Create Build Project"), warning)
+        if (commander, address, market_id) == (
+            self.plugin.cmdr_name, self.plugin.current_system_address, self.plugin.current_market_id,
+        ):
+            self.plugin.invalidate_project_location_cache()
+            self.plugin._project_location_cache = (address, market_id, result, time.monotonic())
+            self.plugin.current_build_id = build_id
+            self.plugin.update_create_button()
             self.plugin.maybe_clear_phantom_commodities(build_id, result)
             self.plugin.queue_initial_project_supply_update(build_id, depot_fields)
-            open_url(f"https://ravencolonial.com/#build={build_id}")
+        open_url(f"https://ravencolonial.com/#build={build_id}")
         self.result = result
         self.dialog.destroy()
 
@@ -1002,4 +1041,5 @@ class CreateProjectDialog:
 
     def _on_cancel(self) -> None:
         """Handle cancel button click."""
-        self.dialog.destroy()
+        if not self.cancel_button.instate(["disabled"]):
+            self.dialog.destroy()

@@ -834,7 +834,7 @@ class RavencolonialAPIClient:
 
             logger.debug("create_project response HTTP %s", response.status_code)
             result = response.json()
-            logger.info("Created project buildId=%s", result.get("buildId"))
+            logger.info("Create project response buildId=%s", resolve_build_id(result))
             return result
 
         except HTTP_CLIENT_ERRORS as e:

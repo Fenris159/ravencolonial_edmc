@@ -29,8 +29,9 @@ class ConstructionCompletionHandler:
         :param api_client: The main plugin instance with API methods
         """
         self.api_client = api_client
+        self._last_completion = None
 
-    def handle_construction_complete(self, entry: Dict[str, Any]) -> bool:
+    def handle_construction_complete(self, entry: Dict[str, Any], created_build_id=None) -> bool:
         """
         Handle a ColonisationConstructionDepot journal event.
 
@@ -67,13 +68,9 @@ class ConstructionCompletionHandler:
             logger.debug("=" * 80)
             return True  # Still return True since we detected completion
 
-        # Find the associated project
-        logger.debug(
-            "Fetching project for SystemAddress: %s, MarketID: %s",
-            self.api_client.current_system_address,
-            self.api_client.current_market_id,
-        )
-        project = self.api_client.get_project(
+        if created_build_id and self._last_completion == (entry, created_build_id):
+            return True
+        project = {"buildId": created_build_id} if created_build_id else self.api_client.get_project(
             self.api_client.current_system_address,
             self.api_client.current_market_id,
             use_location_cache=False,
@@ -103,6 +100,7 @@ class ConstructionCompletionHandler:
         logger.debug(f"Queueing async API call to mark project {build_id} as complete")
         depot_market_id = int(self.api_client.current_market_id)
         self.mark_project_complete_async(build_id, depot_market_id)
+        self._last_completion = (entry, build_id)
 
         # Update status for user
         logger.debug("Showing completion notification to user")
