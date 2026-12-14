@@ -8,7 +8,7 @@ import json
 import logging
 from typing import Any, Dict, Optional
 
-from ..api.client import normalize_commodity_key
+from ..api.client import normalize_commodity_key, resolve_build_id
 from ..i18n import trf
 from ..overlay.project_cache import apply_project_cache_update
 
@@ -62,6 +62,8 @@ class JournalEventHandler:
         project: Optional[Dict[str, Any]],
         depot_fields: Dict[str, Any],
         remaining_changed: bool,
+        *,
+        detached=False,
     ) -> None:
         """Queue a changed depot snapshot while suppressing duplicate payloads."""
         if not remaining_changed:
@@ -78,9 +80,17 @@ class JournalEventHandler:
             return
         logger.info("Patching project %s with depot state changes", build_id)
         origin_handler = getattr(self.plugin, "fc_handler", None)
-        self.plugin.queue_api_call(
-            self.plugin.patch_project_depot_state, build_id, payload, sig, origin_handler,
-        )
+
+        def patch():
+            # The journal PATCH and submission retry share this snapshot on the serial API queue.
+            if depot_fields.get("patched_build_id") == str(build_id):
+                return
+            if detached:
+                self.plugin.api_client.patch_project_update(build_id, payload)
+            elif self.plugin.patch_project_depot_state(build_id, payload, sig, origin_handler):
+                depot_fields["patched_build_id"] = str(build_id)
+
+        self.plugin.queue_api_call(patch)
 
     @staticmethod
     def _depot_project_drifted(project: Optional[Dict[str, Any]], remaining_need: Dict[str, int]) -> bool:
@@ -181,6 +191,7 @@ class JournalEventHandler:
 
         remaining_need = depot_fields["remaining_need"]
         project, build_id = self._resolve_depot_project()
+        self.plugin._record_pending_depot(entry, depot_fields, handled=False)
         previous_need = self.plugin._depot_remaining_need_by_build_id.get(str(build_id))
         server_drifted = self._depot_project_drifted(project, remaining_need)
         remaining_changed = remaining_need != previous_need or server_drifted
@@ -238,21 +249,10 @@ class JournalEventHandler:
             self.plugin.current_market_id,
             use_location_cache=True,
         )
-        if not project:
-            logger.warning(f"No project found for market {self.plugin.current_market_id}")
-            return
-
-        build_id = project.get('buildId')
-        if not build_id:
-            logger.warning("Project found but no buildId")
-            return
+        build_id = resolve_build_id(project)
 
         # Extract delivered commodities from Contributions
-        contributions = entry.get('Contributions', [])
-        if not contributions:
-            logger.debug("No contributions in this event")
-            return
-
+        contributions = entry.get('Contributions') or []
         # Build cargo diff from contributions
         cargo_diff = {}
         for contribution in contributions:
@@ -261,7 +261,11 @@ class JournalEventHandler:
             if commodity_name and delivered_amount > 0:
                 cargo_diff[commodity_name] = cargo_diff.get(commodity_name, 0) + delivered_amount
 
-        if cargo_diff:
+        if not build_id:
+            pending = self.plugin._pending_project_for(entry)
+            if pending and cargo_diff:
+                pending["contributions"].append(cargo_diff)
+        elif cargo_diff:
             total_delivered = sum(cargo_diff.values())
             logger.info(f"Submitting {total_delivered} units to project {build_id}: {cargo_diff}")
             # Update commander contribution (for bar graph)

@@ -1202,20 +1202,30 @@ class UIManager:
             depot_fields=depot_fields,
         )
 
+        dock = p._begin_project_submission(depot_fields)
+        if dock is None:
+            self._link_build_inflight = False
+            self.update_create_button()
+            return
+
         def finish(res: Dict[str, Any]) -> None:
             try:
+                p._finish_project_submission(dock, res.get("build_id"))
                 if show_link_build_site_phase_dialog(res):
                     return
-                apply_link_build_site_success(p, res, depot_fields)
+                apply_link_build_site_success(p, res, dock)
                 self.refresh_plan_site_row_state()
                 self.update_create_button()
             finally:
                 self._link_build_inflight = False
                 self.update_create_button()
 
+        api_key = p.api_client.api_key
+
         def run() -> None:
-            r = run_link_build_site_worker(ctx)
+            r = run_link_build_site_worker(ctx, api_key)
             if p.schedule_after(0, lambda: finish(r)) is None:
+                p._pending_projects.pop(dock, None)
                 self._link_build_inflight = False
                 p.schedule_after(0, self.update_create_button)
 
