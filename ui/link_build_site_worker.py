@@ -349,7 +349,7 @@ def apply_link_build_site_success(
     if bid:
         p.current_build_id = bid
         p.maybe_clear_phantom_commodities(bid, res.get("project"))
-        p.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=bid)
+        p.queue_initial_project_supply_update(bid, depot_fields)
     p.invalidate_project_location_cache()
     if res.get("warning"):
         messagebox.showwarning(tr("Link Build Site"), res["warning"])

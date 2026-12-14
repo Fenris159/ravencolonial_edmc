@@ -1005,7 +1005,7 @@ class CreateProjectDialog:
             self.plugin.current_build_id = build_id
             self.plugin.update_create_button()
             self.plugin.maybe_clear_phantom_commodities(build_id, result)
-            self.plugin.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=build_id)
+            self.plugin.queue_initial_project_supply_update(build_id, depot_fields)
         open_url(f"https://ravencolonial.com/#build={build_id}")
         self.result = result
         self.dialog.destroy()

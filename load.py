@@ -2232,6 +2232,30 @@ class RavencolonialPlugin:
             {"buildId": build_id, "commodities": zero_map},
         )
 
+    def queue_initial_project_supply_update(
+        self, build_id: str, depot_fields: Dict[str, Any]
+    ) -> None:
+        """
+        Queue a depot PATCH after create/link when PUT did not already reflect live remaining need.
+
+        On a fresh dock, PUT includes the same depot snapshot — skip the redundant PATCH.
+        """
+        if not build_id:
+            return
+
+        submitted = depot_fields["colonisationConstructionDepot"]
+        if submitted.get("MarketID") != self.current_market_id or not self._depot_matches_current_location(submitted):
+            return
+        latest = self.build_depot_project_fields(refresh=False)
+        if latest and (latest["remaining_need"] != depot_fields["remaining_need"] or
+                       latest["maxNeed"] != depot_fields["maxNeed"]):
+            sent_time = _journal_parse_timestamp(submitted)
+            latest_time = _journal_parse_timestamp(latest["colonisationConstructionDepot"])
+            if not sent_time or not latest_time or latest_time >= sent_time:
+                self.journal_handler._queue_depot_patch(build_id, None, latest, True)
+                return
+        self.remember_depot_remaining_need(depot_fields["remaining_need"], build_id=build_id)
+
 
 def update_check_thread():
     """Background thread to check for updates."""
