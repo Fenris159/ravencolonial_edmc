@@ -1575,7 +1575,7 @@ class FleetCarrierHandler:
         finally:
             self._complete_dock_baseline(mid)
 
-    def clear_dock_context(self) -> None:
+    def clear_dock_context(self, *, preserve_ship: bool = False) -> None:
         """Call on Undocked — clears FC dock tracking (SrvSurvey lastDocked parity)."""
         dropped: set[int] = set()
         with self._cargo_state_lock:
@@ -1585,7 +1585,10 @@ class FleetCarrierHandler:
             self.current_station_type = None
             self.current_market_id = None
             self.last_station_services = None
-            self.ship_cargo_tracker.reset()
+            if preserve_ship:
+                self.ship_cargo_tracker.reset_dock()
+            else:
+                self.ship_cargo_tracker.reset()
             self._inventory_frame_id = None
             self._last_inferred_deposit = None
         for mid in dropped:
@@ -1785,18 +1788,27 @@ class FleetCarrierHandler:
         """Classify one journal event and checkpoint its movement and evidence atomically."""
         mid = _coerce_market_id(entry.get('MarketID', self.current_market_id))
         with self._cargo_state_lock:
+            if entry.get('event') == 'CargoTransfer' and self._is_srv_cargo_transfer(entry, state):
+                return self.ship_cargo_tracker.process_srv_transfer(entry)
             eligible = (self.current_station_type == 'FleetCarrier' and self._can_track_carrier(mid)
                         and (self.current_market_id is None or mid == self.current_market_id)
                         and state.get('Docked') is not False and state.get('IsDocked') is not False
                         and not self._load_stealth_mode_setting())
             bank = eligible and any(str(service).lower() == 'squadronbank'
                                     for service in self.last_station_services or [])
+            may_promote_to_bank = (
+                self.current_station_type == 'FleetCarrier'
+                and (
+                    self.last_station_services is None
+                    or any(str(service).lower() == 'squadronbank' for service in self.last_station_services)
+                )
+            )
             self._check_inventory_frame()
             offset = self._offset_unattempted_inferred_deposit(mid, entry, state, complete=complete, bank=bank)
             decision = self.ship_cargo_tracker.process(
                 entry, state, cargo, complete=complete, carrier=eligible, bank=bank,
                 available=self._covered_inventory_stock(mid) if bank else None,
-                offset=offset,
+                offset=offset, may_promote_to_bank=may_promote_to_bank,
             )
             record_id = None
             if eligible:
@@ -1814,6 +1826,13 @@ class FleetCarrierHandler:
         if eligible:
             self._maybe_mirror_selected_fc_cargo_and_refresh(mid)
         return decision
+
+    def _is_srv_cargo_transfer(self, entry: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+        return (
+            not self.ship_cargo_tracker.is_main_ship(state)
+            or any(str(row.get('Direction')).lower() == 'tosrv'
+                   for row in entry.get('Transfers') or [] if isinstance(row, Mapping))
+        )
 
     def _resolve_journal_dir(self, journal_dir: Optional[str]) -> Optional[str]:
         if journal_dir:

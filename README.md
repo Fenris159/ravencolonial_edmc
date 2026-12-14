@@ -74,7 +74,8 @@ For developers, contributors, and anyone who wants journal event names and API-s
 
 ### Commander ship snapshot
 
-- **Journal / state:** `Cargo`, `Loadout`, `SetUserShipName` (via EDMC `state`) drive optional `POST /api/cmdr/currentShip`-style payloads when enabled.
+- The plugin tracks your ship’s cargo automatically. To sync it to RavenColonial, enter your API key and leave **Stealth: commander ship cargo** unchecked in the Ravencolonial settings.
+- Cargo syncs when EDMC starts with a known hold, when the hold or loadout changes, and periodically on flight events.
 
 ### Further reading
 

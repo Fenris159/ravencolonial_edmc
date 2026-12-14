@@ -4,6 +4,18 @@ All notable changes to the Ravencolonial EDMC plugin are documented in this file
 
 Release titles and dates are aligned with [GitHub Releases](https://github.com/Fenris159/ravencolonial_edmc/releases) when published there (using each release’s publish date in UTC, `YYYY-MM-DD`). Older entries may reference releases from the upstream fork history.
 
+## [1.8.8] - 2026-12-05
+
+### Fixed
+
+- Sync known commander cargo when EDMC starts or when you board after starting on foot. Preserve the hold when undocking and refresh RavenColonial during flight.
+- Update the hold after construction deliveries, rescue turn-ins, mission rewards, engineer and broker transactions, and ship destruction.
+- Refresh the current ship after saving API credentials or turning off ship cargo stealth.
+
+### Validation
+
+- 727 tests passed, 1 skipped. Flake8, Python compilation, and release packaging passed.
+
 ## [1.8.7] - 2026-12-04
 
 ### Fixed
